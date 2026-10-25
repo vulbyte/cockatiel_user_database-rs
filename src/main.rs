@@ -27,6 +27,20 @@ use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 /// `src/queries.rs`.
 const MERGE_RESERVED_KEY: &str = "\u{0}__cockatiel_merge__";
 
+/// TEMPORARY global-block bridge.
+///
+/// There is no `BlockUser`/`UnblockUser` op in the pinned `cockatiel-proto`
+/// revision, so the engine tunnels block/unblock through the existing
+/// `WriteUserValue` op under these reserved keys (the same trick as
+/// [`MERGE_RESERVED_KEY`]). A write under `BLOCK_RESERVED_KEY` sets the user's
+/// `"blocked"` flag; `UNBLOCK_RESERVED_KEY` clears it. Neither key is ever
+/// stored as a user value.
+///
+/// MUST stay byte-identical to the constants of the same name in the engine's
+/// `src/user_db_client.rs`.
+const BLOCK_RESERVED_KEY: &str = "\u{0}__cockatiel_block__";
+const UNBLOCK_RESERVED_KEY: &str = "\u{0}__cockatiel_unblock__";
+
 /// TEMPORARY bridge (see [`MERGE_RESERVED_KEY`]): run an account merge tunnelled
 /// through a `WriteUserValue` request. Parses the merge JSON, treats an empty
 /// JSON `primary_uuid7` as the request's own `uuid7` (fallback primary), calls
@@ -85,6 +99,44 @@ async fn dispatch_merge_bridge(
             ok(user, "Users merged".to_string())
         }
         Err(e) => fail("Merge failed", e),
+    }
+}
+
+/// TEMPORARY bridge (see [`BLOCK_RESERVED_KEY`]): a `WriteUserValue` carrying
+/// one of the block reserved keys sets or clears the user's global block
+/// instead of storing a value. The block payload is JSON
+/// `{ "reason": "...", "by": <actor> }`; `by` is passed through as JSON so the
+/// stored `"blocked"` object keeps the actor's structure. The reserved key is
+/// NOT written as a user value.
+async fn dispatch_block_bridge(
+    db: &Arc<UserDatabase>,
+    key: &str,
+    wv: &proto::UserValueRequest,
+) -> UserDbResponse {
+    if key == UNBLOCK_RESERVED_KEY {
+        return match db.clear_block(&wv.uuid7).await {
+            Ok(Some(user)) => ok(Some(user), "User unblocked".to_string()),
+            Ok(None) => fail("Unblock failed", "User not found"),
+            Err(e) => fail("Unblock failed", e.to_string()),
+        };
+    }
+
+    #[derive(serde::Deserialize)]
+    struct BlockArgs {
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        by: serde_json::Value,
+    }
+    let args: BlockArgs = match serde_json::from_str(&wv.value) {
+        Ok(a) => a,
+        Err(e) => return fail("Block failed", format!("invalid block payload: {}", e)),
+    };
+    let by_json = args.by.to_string();
+    match db.set_block(&wv.uuid7, &args.reason, &by_json).await {
+        Ok(Some(user)) => ok(Some(user), "User blocked".to_string()),
+        Ok(None) => fail("Block failed", "User not found"),
+        Err(e) => fail("Block failed", e.to_string()),
     }
 }
 
@@ -515,6 +567,11 @@ async fn dispatch(db: &Arc<UserDatabase>, request: &UserDbRequest) -> UserDbResp
             if wv.key == MERGE_RESERVED_KEY {
                 return dispatch_merge_bridge(db, wv).await;
             }
+            // TEMPORARY bridge: the block reserved keys set/clear the global
+            // block — see `dispatch_block_bridge`.
+            if wv.key == BLOCK_RESERVED_KEY || wv.key == UNBLOCK_RESERVED_KEY {
+                return dispatch_block_bridge(db, &wv.key, wv).await;
+            }
             match db.write_user_value(&wv.uuid7, &wv.key, &wv.value).await {
                 Ok(Some(value)) => ok_value(
                     proto::UserValueResult {
@@ -775,5 +832,68 @@ mod tests {
                 .unwrap(),
             "dark"
         );
+    }
+
+    /// The global-block bridge: a `WriteUserValue` under the block reserved key
+    /// sets the `"blocked"` flag, under the unblock key clears it, and neither
+    /// reserved key is ever stored as a user value.
+    #[tokio::test]
+    async fn block_bridge_sets_and_clears_the_block_flag() {
+        let dir =
+            std::env::temp_dir().join(format!("cok_udb_block_test_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(UserDatabase::new());
+        db.initialize(&dir.join("t.db")).await.unwrap();
+
+        let chan = proto::ChannelRef {
+            platform: "test".into(),
+            channel_id: "c1".into(),
+            handle: "u".into(),
+        };
+        let uid = db.add_user("u", Some(&chan)).await.unwrap().uuid7;
+
+        let block_req = UserDbRequest {
+            auth_token: "t".into(),
+            op: Some(user_db_request::Op::WriteUserValue(
+                proto::UserValueRequest {
+                    uuid7: uid.clone(),
+                    key: BLOCK_RESERVED_KEY.into(),
+                    value: serde_json::json!({
+                        "reason": "spam",
+                        "by": { "uuid7": "mod-1", "platform": "twitch", "handle": "mod" },
+                    })
+                    .to_string(),
+                },
+            )),
+        };
+        let resp = dispatch(&db, &block_req).await;
+        assert!(resp.success, "block bridge must succeed: {}", resp.error);
+        let flags: serde_json::Value =
+            serde_json::from_str(&resp.user.as_ref().unwrap().flags).unwrap();
+        assert_eq!(flags["blocked"]["reason"], "spam");
+        assert_eq!(flags["blocked"]["by"]["uuid7"], "mod-1");
+        assert!(
+            db.read_user_value(&uid, BLOCK_RESERVED_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "the block reserved key must never be stored as a value"
+        );
+
+        let unblock_req = UserDbRequest {
+            auth_token: "t".into(),
+            op: Some(user_db_request::Op::WriteUserValue(
+                proto::UserValueRequest {
+                    uuid7: uid.clone(),
+                    key: UNBLOCK_RESERVED_KEY.into(),
+                    value: String::new(),
+                },
+            )),
+        };
+        let resp = dispatch(&db, &unblock_req).await;
+        assert!(resp.success, "unblock bridge must succeed: {}", resp.error);
+        let flags: serde_json::Value =
+            serde_json::from_str(&resp.user.as_ref().unwrap().flags).unwrap();
+        assert!(flags.get("blocked").is_none(), "unblock must clear the key");
     }
 }

@@ -1262,6 +1262,102 @@ impl UserDatabase {
         self.get_user_by_uuid(uuid7).await
     }
 
+    /// Parse a user's `flags` JSON text into an object map, tolerating malformed
+    /// or non-object values (they become an empty map).
+    fn flags_object(flags: &str) -> serde_json::Map<String, serde_json::Value> {
+        match serde_json::from_str::<serde_json::Value>(flags) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        }
+    }
+
+    /// Set the per-user global block. Stores a `"blocked"` key inside the
+    /// `flags` JSON text column as `{"reason", "at" (epoch ms), "by"}` where
+    /// `by_json` is the acting moderator as JSON (kept structured when it
+    /// parses, otherwise stored as a plain string). Returns the updated user, or
+    /// `None` when the user does not exist.
+    pub async fn set_block(
+        &self,
+        uuid7: &str,
+        reason: &str,
+        by_json: &str,
+    ) -> Result<Option<User>, Box<dyn std::error::Error>> {
+        let Some(user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        let mut flags = Self::flags_object(&user.flags);
+        let by = serde_json::from_str::<serde_json::Value>(by_json)
+            .unwrap_or_else(|_| serde_json::Value::String(by_json.to_string()));
+        flags.insert(
+            "blocked".to_string(),
+            serde_json::json!({
+                "reason": reason,
+                "at": Self::now_ms(),
+                "by": by,
+            }),
+        );
+        self.write_flags(uuid7, &serde_json::Value::Object(flags).to_string())
+            .await
+    }
+
+    /// Clear the per-user global block by removing the `"blocked"` key from the
+    /// `flags` JSON text column. Returns the updated user, or `None` when the
+    /// user does not exist.
+    pub async fn clear_block(
+        &self,
+        uuid7: &str,
+    ) -> Result<Option<User>, Box<dyn std::error::Error>> {
+        let Some(user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        let mut flags = Self::flags_object(&user.flags);
+        flags.remove("blocked");
+        self.write_flags(uuid7, &serde_json::Value::Object(flags).to_string())
+            .await
+    }
+
+    /// Persist a full replacement `flags` blob for a user. Uses the read-modify-
+    /// write DELETE + INSERT discipline the RP module documents: turso 0.1.0's
+    /// `UPDATE` can silently fail to commit, so the row is deleted and re-inserted
+    /// with every column (all derived from the row we just read). Serialized by
+    /// the shared `write_lock` like the other multi-statement mutations.
+    async fn write_flags(
+        &self,
+        uuid7: &str,
+        flags: &str,
+    ) -> Result<Option<User>, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        let Some(user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        let conn = self.conn().await?;
+        conn.execute("DELETE FROM users WHERE uuid7 = ?1", turso::params![uuid7])
+            .await?;
+        conn.execute(
+            "INSERT INTO users (uuid7, schema_version, username, is_sponsor, is_moderator, is_admin, is_owner, score, commendations, reprimands, flags, created_at, updated_at, total_score, messages_sent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            turso::params![
+                user.uuid7,
+                SCHEMA_VERSION as i64,
+                user.username,
+                user.is_sponsor as i64,
+                user.is_moderator as i64,
+                user.is_admin as i64,
+                user.is_owner as i64,
+                user.score as i64,
+                user.commendations as i64,
+                user.reprimands as i64,
+                flags,
+                user.created_at,
+                Self::now_ms(),
+                user.total_score as i64,
+                user.messages_sent as i64,
+            ],
+        )
+        .await?;
+        self.get_user_by_uuid(uuid7).await
+    }
+
     pub async fn set_roles(
         &self,
         uuid7: &str,
@@ -2072,5 +2168,54 @@ mod tests {
             (at_5000 - at_1000).abs() < 1e-6,
             "activity must saturate at msg_ref=1000, got {at_5000} vs {at_1000}"
         );
+    }
+
+    /// Pins the turso 0.1.5 UPDATE-vs-read-modify-write question this feature
+    /// depends on: can a plain `update_flags` UPDATE be observed by a later
+    /// read on the same connection? If this ever starts failing the block
+    /// feature's DELETE+INSERT fallback is the reason.
+    #[tokio::test]
+    async fn update_flags_persists_across_reads() {
+        let db = temp_db().await;
+        let uid = add(&db, "flaguser", "cf").await;
+
+        db.update_flags(&uid, r#"{"theme":"dark"}"#).await.unwrap();
+        let reread = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        let flags: serde_json::Value = serde_json::from_str(&reread.flags).unwrap();
+        assert_eq!(
+            flags["theme"], "dark",
+            "turso UPDATE must persist the flags column"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_block_merges_flags_and_clear_block_removes_the_key() {
+        let db = temp_db().await;
+        let uid = add(&db, "blockme", "cb").await;
+        // An unrelated pre-existing flag must survive the block/unblock cycle.
+        db.update_flags(&uid, r#"{"theme":"dark"}"#).await.unwrap();
+
+        let by = r#"{"uuid7":"mod-1","platform":"twitch","handle":"mod"}"#;
+        let blocked = db.set_block(&uid, "spam", by).await.unwrap().unwrap();
+        let flags: serde_json::Value = serde_json::from_str(&blocked.flags).unwrap();
+        assert_eq!(flags["theme"], "dark", "existing flags must be preserved");
+        assert_eq!(flags["blocked"]["reason"], "spam");
+        assert_eq!(flags["blocked"]["by"]["uuid7"], "mod-1");
+        assert!(flags["blocked"]["at"].as_i64().unwrap() > 0);
+
+        // Persisted across a fresh read (the DELETE+INSERT must commit).
+        let reread = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        let flags: serde_json::Value = serde_json::from_str(&reread.flags).unwrap();
+        assert_eq!(flags["blocked"]["reason"], "spam");
+        assert_eq!(reread.username, "blockme", "row identity must survive");
+
+        let cleared = db.clear_block(&uid).await.unwrap().unwrap();
+        let flags: serde_json::Value = serde_json::from_str(&cleared.flags).unwrap();
+        assert!(flags.get("blocked").is_none(), "clear must remove the key");
+        assert_eq!(flags["theme"], "dark");
+
+        // A missing user is reported as None, not an error.
+        assert!(db.set_block("missing", "x", "{}").await.unwrap().is_none());
+        assert!(db.clear_block("missing").await.unwrap().is_none());
     }
 }

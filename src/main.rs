@@ -41,6 +41,11 @@ const MERGE_RESERVED_KEY: &str = "\u{0}__cockatiel_merge__";
 const BLOCK_RESERVED_KEY: &str = "\u{0}__cockatiel_block__";
 const UNBLOCK_RESERVED_KEY: &str = "\u{0}__cockatiel_unblock__";
 
+/// TEMPORARY username-rename bridge: no `SetUsername` op exists in the pinned
+/// proto, so the engine writes the new name under this reserved key. The
+/// WriteUserValue handler intercepts it and never stores it as a user value.
+const SET_USERNAME_RESERVED_KEY: &str = "\u{0}__cockatiel_set_username__";
+
 /// TEMPORARY bridge (see [`MERGE_RESERVED_KEY`]): run an account merge tunnelled
 /// through a `WriteUserValue` request. Parses the merge JSON, treats an empty
 /// JSON `primary_uuid7` as the request's own `uuid7` (fallback primary), calls
@@ -571,6 +576,13 @@ async fn dispatch(db: &Arc<UserDatabase>, request: &UserDbRequest) -> UserDbResp
             // block — see `dispatch_block_bridge`.
             if wv.key == BLOCK_RESERVED_KEY || wv.key == UNBLOCK_RESERVED_KEY {
                 return dispatch_block_bridge(db, &wv.key, wv).await;
+            }
+            if wv.key == SET_USERNAME_RESERVED_KEY {
+                return match db.set_username(&wv.uuid7, &wv.value).await {
+                    Ok(Some(user)) => ok(Some(user), "Username updated".to_string()),
+                    Ok(None) => fail("Rename failed", "User not found or empty username"),
+                    Err(e) => fail("Rename failed", e.to_string()),
+                };
             }
             match db.write_user_value(&wv.uuid7, &wv.key, &wv.value).await {
                 Ok(Some(value)) => ok_value(

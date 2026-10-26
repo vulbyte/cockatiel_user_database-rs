@@ -1248,6 +1248,26 @@ impl UserDatabase {
         self.get_user_by_uuid(uuid7).await
     }
 
+    /// Change a user's display username. Used by the TUI's rename action via
+    /// the reserved WriteUserValue bridge (no proto op yet).
+    pub async fn set_username(
+        &self,
+        uuid7: &str,
+        username: &str,
+    ) -> Result<Option<User>, Box<dyn std::error::Error>> {
+        let username = username.trim();
+        if username.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn().await?;
+        conn.execute(
+            "UPDATE users SET username = ?2, updated_at = ?3 WHERE uuid7 = ?1",
+            turso::params![uuid7, username, Self::now_ms()],
+        )
+        .await?;
+        self.get_user_by_uuid(uuid7).await
+    }
+
     pub async fn update_flags(
         &self,
         uuid7: &str,
@@ -2185,6 +2205,25 @@ mod tests {
         assert_eq!(
             flags["theme"], "dark",
             "turso UPDATE must persist the flags column"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_username_persists_and_rejects_empty_names() {
+        let db = temp_db().await;
+        let uid = add(&db, "oldname", "rn").await;
+
+        let user = db.set_username(&uid, "  newname  ").await.unwrap().unwrap();
+        assert_eq!(user.username, "newname");
+        let reread = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        assert_eq!(reread.username, "newname");
+        assert!(
+            db.set_username(&uid, "   ").await.unwrap().is_none(),
+            "empty rename must not touch the row"
+        );
+        assert_eq!(
+            db.get_user_by_uuid(&uid).await.unwrap().unwrap().username,
+            "newname"
         );
     }
 

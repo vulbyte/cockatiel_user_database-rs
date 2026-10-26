@@ -14,3 +14,6 @@ user_data_backup.db
 
 # macOS
 .DS_Store
+
+# Local user-db backups
+*.db.bak-*

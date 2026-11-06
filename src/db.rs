@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
-use crate::proto::{ChannelRef, User};
+use crate::proto::{
+    BanRecord, BanUserRequest, ChannelRef, TimeoutRecord, TimeoutUserRequest, User,
+};
 
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// History of commend/reprimand events (giver → recipient), the source of the
 /// 24h reprimand cooldown. All user rating data lives here — centralized and
@@ -61,6 +63,57 @@ CREATE TABLE IF NOT EXISTS user_values (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (user_uuid7, key)
 )";
+
+/// Bans and timeouts: the canonical per-user moderation store. `issuer_uuid7`
+/// is NOT NULL (the acting moderator, or the broadcaster/owner for a native ban
+/// whose platform omits the actor). A ban is active while `unbanned_at IS NULL`;
+/// a timeout is active while `removed_at IS NULL` (expiry is a read-time check).
+/// The `(issuer_uuid7, ...)` indexes back the "undo everything a given moderator
+/// issued since a date" audit. NOTE: turso/Limbo rejects partial indexes, so the
+/// active-set reads use a plain `WHERE ... IS NULL` filter over the full
+/// per-user index instead.
+///
+/// Run via `execute_batch`: `execute` parses ONLY the first statement, so the
+/// per-table CREATE + CREATE INDEX must all be in one batch.
+const CREATE_BANS_AND_TIMEOUTS: &str = "
+CREATE TABLE IF NOT EXISTS user_bans (
+    ban_id TEXT PRIMARY KEY,
+    user_uuid7 TEXT NOT NULL,
+    timeline_event_id TEXT,
+    banned_at INTEGER NOT NULL,
+    issuer_uuid7 TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    channel_id TEXT NOT NULL DEFAULT '',
+    handle TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'internal',
+    correlation_id TEXT,
+    appeals TEXT NOT NULL DEFAULT '[]',
+    unbanned_at INTEGER,
+    unbanned_by_uuid7 TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_user_bans_user ON user_bans(user_uuid7);
+CREATE INDEX IF NOT EXISTS idx_user_bans_issuer ON user_bans(issuer_uuid7, banned_at);
+CREATE TABLE IF NOT EXISTS user_timeouts (
+    timeout_id TEXT PRIMARY KEY,
+    user_uuid7 TEXT NOT NULL,
+    timeline_event_id TEXT,
+    issued_at INTEGER NOT NULL,
+    issuer_uuid7 TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    channel_id TEXT NOT NULL DEFAULT '',
+    handle TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'internal',
+    correlation_id TEXT,
+    duration_secs INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    removed_at INTEGER,
+    removed_by_uuid7 TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_user_timeouts_user ON user_timeouts(user_uuid7);
+CREATE INDEX IF NOT EXISTS idx_user_timeouts_issuer ON user_timeouts(issuer_uuid7, issued_at);
+";
 
 #[derive(Debug, Clone)]
 pub struct UserDatabase {
@@ -132,9 +185,9 @@ impl Default for RankConfig {
             // much less than the old 1.0/0.5/0.25/0 curve.
             decay_boundaries_days: vec![365, 730, 1095, 1460],
             decay_weights: vec![1.0, 0.95, 0.9, 0.8],
-            w_comm: 1.0,
-            score_divisor: 2000.0,
-            msg_ref: 1000.0,
+            w_comm: 0.1,
+            score_divisor: 20_000.0,
+            msg_ref: 10_000.0,
             w_act: 2.0,
             rep_base: 1.0,
             rep_density_w: 5.0,
@@ -268,6 +321,9 @@ impl UserDatabase {
         // statements in this string used to be silently dropped. `execute_batch`
         // parses and runs every statement, so the table and both indexes exist.
         conn.execute_batch(CREATE_RATING_HISTORY).await?;
+        // Bans/timeouts: tables + indexes in one batch (same multi-statement
+        // reason as rating_history).
+        conn.execute_batch(CREATE_BANS_AND_TIMEOUTS).await?;
 
         // Migration to schema v2: add `total_score` + `messages_sent`. On an
         // existing v1 database the columns are absent, so `CREATE TABLE IF NOT
@@ -873,29 +929,25 @@ impl UserDatabase {
         delta: i32,
         is_commendation: bool,
     ) -> Result<Option<User>, Box<dyn std::error::Error>> {
-        let conn = self.conn().await?;
-        let now = Self::now_ms();
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
 
         if is_commendation {
             // A commendation earns score: it bumps the spendable score, the
             // lifetime total, and the commendations counter.
-            conn.execute(
-                "UPDATE users SET score = score + ?1, total_score = total_score + ?1,
-                        commendations = commendations + 1, updated_at = ?3 WHERE uuid7 = ?2",
-                turso::params![delta, uuid7, now],
-            )
-            .await?;
+            user.score = user.score.saturating_add(delta);
+            user.total_score = user.total_score.saturating_add(delta);
+            user.commendations = user.commendations.saturating_add(1);
         } else {
             // A reprimand is a slap on the wrist: it records the reprimand
             // counter and the history event (which feeds the user's rank) but
-            // NEVER touches score or total_score — a user's standing is
-            // reflected in rank, not in their spendable balance.
-            conn.execute(
-                "UPDATE users SET reprimands = reprimands + 1, updated_at = ?3 WHERE uuid7 = ?2",
-                turso::params![delta, uuid7, now],
-            )
-            .await?;
+            // NEVER touches score or total_score.
+            user.reprimands = user.reprimands.saturating_add(1);
         }
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
 
         self.get_user_by_uuid(uuid7).await
     }
@@ -909,25 +961,21 @@ impl UserDatabase {
         uuid7: &str,
         delta: i32,
     ) -> Result<Option<User>, Box<dyn std::error::Error>> {
-        let conn = self.conn().await?;
-        let now = Self::now_ms();
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
 
         // Positive deltas are EARNED — they bump both the spendable score and
         // the lifetime total. Negative deltas (penalties) only reduce the
         // spendable balance; the lifetime total records what was earned, never
         // what was spent or penalized.
+        user.score = user.score.saturating_add(delta);
         if delta >= 0 {
-            conn.execute(
-                "UPDATE users SET score = score + ?1, total_score = total_score + ?1, updated_at = ?2 WHERE uuid7 = ?3",
-                turso::params![delta, now, uuid7],
-            ).await?;
-        } else {
-            conn.execute(
-                "UPDATE users SET score = score + ?1, updated_at = ?2 WHERE uuid7 = ?3",
-                turso::params![delta, now, uuid7],
-            )
-            .await?;
+            user.total_score = user.total_score.saturating_add(delta);
         }
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
 
         self.get_user_by_uuid(uuid7).await
     }
@@ -938,12 +986,14 @@ impl UserDatabase {
         &self,
         uuid7: &str,
     ) -> Result<Option<User>, Box<dyn std::error::Error>> {
-        let conn = self.conn().await?;
-        conn.execute(
-            "UPDATE users SET messages_sent = messages_sent + 1, updated_at = ?2 WHERE uuid7 = ?1",
-            turso::params![uuid7, Self::now_ms()],
-        )
-        .await?;
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        user.messages_sent = user.messages_sent.saturating_add(1);
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
+
         self.get_user_by_uuid(uuid7).await
     }
 
@@ -952,13 +1002,10 @@ impl UserDatabase {
     /// negative). The lifetime `total_score` is untouched. Returns the updated
     /// user on success, or `None` when the user is missing or lacks the funds.
     ///
-    /// The single `WHERE ... score >= ?amount` makes the deduct atomic, and
-    /// turso's `execute` returns the number of rows the statement changed
-    /// (`n_change`), so 0 changed rows is the authoritative "no such user or
-    /// insufficient funds" signal. Relying on that count (instead of a
-    /// separate balance pre-read) is what closes the double-spend window: if
-    /// the balance drops between a read and the update, the guarded UPDATE
-    /// matches 0 rows and we report failure rather than a phantom success.
+    /// The check-then-write happens under the shared `write_lock` (via the
+    /// read-modify-write `persist_user`), which is what closes the double-spend
+    /// window: all score mutations serialize on that lock, so the balance read
+    /// cannot be raced by a concurrent deduct.
     pub async fn deduct_score(
         &self,
         uuid7: &str,
@@ -967,16 +1014,17 @@ impl UserDatabase {
         if amount <= 0 {
             return self.get_user_by_uuid(uuid7).await;
         }
-        let conn = self.conn().await?;
-        let changed = conn
-            .execute(
-                "UPDATE users SET score = score - ?1, updated_at = ?2 WHERE uuid7 = ?3 AND score >= ?1",
-                turso::params![amount, Self::now_ms(), uuid7],
-            )
-            .await?;
-        if changed == 0 {
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        if user.score < amount {
             return Ok(None);
         }
+        user.score -= amount;
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
+
         self.get_user_by_uuid(uuid7).await
     }
 
@@ -1259,12 +1307,13 @@ impl UserDatabase {
         if username.is_empty() {
             return Ok(None);
         }
-        let conn = self.conn().await?;
-        conn.execute(
-            "UPDATE users SET username = ?2, updated_at = ?3 WHERE uuid7 = ?1",
-            turso::params![uuid7, username, Self::now_ms()],
-        )
-        .await?;
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        user.username = username.to_string();
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
         self.get_user_by_uuid(uuid7).await
     }
 
@@ -1273,12 +1322,13 @@ impl UserDatabase {
         uuid7: &str,
         flags: &str,
     ) -> Result<Option<User>, Box<dyn std::error::Error>> {
-        let conn = self.conn().await?;
-        conn.execute(
-            "UPDATE users SET flags = ?2, updated_at = ?3 WHERE uuid7 = ?1",
-            turso::params![uuid7, flags, Self::now_ms()],
-        )
-        .await?;
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        user.flags = flags.to_string();
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
         self.get_user_by_uuid(uuid7).await
     }
 
@@ -1378,6 +1428,44 @@ impl UserDatabase {
         self.get_user_by_uuid(uuid7).await
     }
 
+    /// Persist a full `users` row via DELETE + INSERT — the turso 0.1.x-safe
+    /// alternative to `UPDATE`, which can silently fail to commit (see
+    /// [`write_flags`]; the RP module hit the same bug). The caller holds
+    /// `write_lock`, has already read the row into `user`, mutated it in memory
+    /// and set `updated_at`. Returns nothing; callers re-read for the canonical
+    /// record (rank is recomputed on read).
+    async fn persist_user(&self, user: &User) -> Result<(), Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        conn.execute(
+            "DELETE FROM users WHERE uuid7 = ?1",
+            turso::params![user.uuid7.clone()],
+        )
+        .await?;
+        conn.execute(
+            "INSERT INTO users (uuid7, schema_version, username, is_sponsor, is_moderator, is_admin, is_owner, score, commendations, reprimands, flags, created_at, updated_at, total_score, messages_sent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            turso::params![
+                user.uuid7.clone(),
+                SCHEMA_VERSION as i64,
+                user.username.clone(),
+                user.is_sponsor as i64,
+                user.is_moderator as i64,
+                user.is_admin as i64,
+                user.is_owner as i64,
+                user.score as i64,
+                user.commendations as i64,
+                user.reprimands as i64,
+                user.flags.clone(),
+                user.created_at,
+                user.updated_at,
+                user.total_score as i64,
+                user.messages_sent as i64,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn set_roles(
         &self,
         uuid7: &str,
@@ -1386,18 +1474,16 @@ impl UserDatabase {
         is_admin: bool,
         is_owner: bool,
     ) -> Result<Option<User>, Box<dyn std::error::Error>> {
-        let conn = self.conn().await?;
-        conn.execute(
-            "UPDATE users SET is_sponsor = ?2, is_moderator = ?3, is_admin = ?4, is_owner = ?5, updated_at = ?6 WHERE uuid7 = ?1",
-            turso::params![
-                uuid7,
-                is_sponsor as i64,
-                is_moderator as i64,
-                is_admin as i64,
-                is_owner as i64,
-                Self::now_ms(),
-            ],
-        ).await?;
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        user.is_sponsor = is_sponsor;
+        user.is_moderator = is_moderator;
+        user.is_admin = is_admin;
+        user.is_owner = is_owner;
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
         self.get_user_by_uuid(uuid7).await
     }
 
@@ -1492,13 +1578,398 @@ impl UserDatabase {
         Ok(out)
     }
 
+    // ── Bans & timeouts ───────────────────────────────────
+
+    /// The documented 250-char ceiling for a ban/timeout reason.
+    const REASON_MAX_CHARS: usize = 250;
+
+    fn truncate_reason(reason: &str) -> String {
+        reason.chars().take(Self::REASON_MAX_CHARS).collect()
+    }
+
+    /// Ban a user. Returns the created [`BanRecord`], or `None` when the user
+    /// does not exist. Serialized by `write_lock` so the check-then-insert is
+    /// atomic under concurrency.
+    pub async fn ban_user(
+        &self,
+        req: &BanUserRequest,
+    ) -> Result<Option<BanRecord>, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        if self.get_user_by_uuid(&req.user_uuid7).await?.is_none() {
+            return Ok(None);
+        }
+        let conn = self.conn().await?;
+        let ban_id = uuid::Uuid::now_v7().to_string();
+        let now = Self::now_ms();
+        let reason = Self::truncate_reason(&req.reason);
+        let source = if req.source.is_empty() {
+            "internal"
+        } else {
+            &req.source
+        };
+        conn.execute(
+            "INSERT INTO user_bans (ban_id, user_uuid7, timeline_event_id, banned_at, issuer_uuid7, reason, platform, channel_id, handle, source, correlation_id, appeals, unbanned_at, unbanned_by_uuid7)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '[]', NULL, NULL)",
+            turso::params![
+                ban_id.clone(),
+                req.user_uuid7.clone(),
+                req.timeline_event_id.clone(),
+                now,
+                req.issuer_uuid7.clone(),
+                reason,
+                req.platform.clone(),
+                req.channel_id.clone(),
+                req.handle.clone(),
+                source,
+                req.correlation_id.clone(),
+            ],
+        )
+        .await?;
+        self.get_ban_record(&ban_id).await
+    }
+
+    /// Lift a ban (or every active ban for the user when `ban_id` is empty).
+    /// Returns the number of bans lifted.
+    pub async fn unban_user(
+        &self,
+        user_uuid7: &str,
+        issuer_uuid7: &str,
+        ban_id: &str,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        if self.get_user_by_uuid(user_uuid7).await?.is_none() {
+            return Ok(0);
+        }
+        let conn = self.conn().await?;
+        let now = Self::now_ms();
+        let changed = if ban_id.is_empty() {
+            conn.execute(
+                "UPDATE user_bans SET unbanned_at = ?3, unbanned_by_uuid7 = ?4 WHERE user_uuid7 = ?1 AND unbanned_at IS NULL",
+                turso::params![user_uuid7, now, issuer_uuid7],
+            )
+            .await?
+        } else {
+            conn.execute(
+                "UPDATE user_bans SET unbanned_at = ?3, unbanned_by_uuid7 = ?4 WHERE ban_id = ?1 AND user_uuid7 = ?2 AND unbanned_at IS NULL",
+                turso::params![ban_id, user_uuid7, now, issuer_uuid7],
+            )
+            .await?
+        };
+        Ok(changed as usize)
+    }
+
+    /// Append an appeal to a ban (empty `ban_id` = the user's most recent active
+    /// ban). Returns the updated record, or `None` when there is no matching ban.
+    pub async fn appeal_ban(
+        &self,
+        user_uuid7: &str,
+        ban_id: &str,
+        text: &str,
+    ) -> Result<Option<BanRecord>, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        let conn = self.conn().await?;
+        // Resolve the target ban: explicit id, else the most recent active ban.
+        let resolved_id = if ban_id.is_empty() {
+            let mut rows = conn
+                .query(
+                    "SELECT ban_id FROM user_bans WHERE user_uuid7 = ?1 AND unbanned_at IS NULL ORDER BY banned_at DESC LIMIT 1",
+                    turso::params![user_uuid7],
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => row.get::<String>(0)?,
+                None => return Ok(None),
+            }
+        } else {
+            let mut rows = conn
+                .query(
+                    "SELECT ban_id FROM user_bans WHERE ban_id = ?1 AND user_uuid7 = ?2",
+                    turso::params![ban_id, user_uuid7],
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => row.get::<String>(0)?,
+                None => return Ok(None),
+            }
+        };
+
+        let mut rows = conn
+            .query(
+                "SELECT appeals FROM user_bans WHERE ban_id = ?1",
+                turso::params![resolved_id.clone()],
+            )
+            .await?;
+        let current = match rows.next().await? {
+            Some(row) => row.get::<String>(0)?,
+            None => return Ok(None),
+        };
+        let mut appeals: Vec<String> = serde_json::from_str(&current).unwrap_or_default();
+        appeals.push(text.to_string());
+        let updated = serde_json::to_string(&appeals).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "UPDATE user_bans SET appeals = ?2 WHERE ban_id = ?1",
+            turso::params![resolved_id.clone(), updated],
+        )
+        .await?;
+        self.get_ban_record(&resolved_id).await
+    }
+
+    /// The uuid7 of every currently-banned user (an active ban = `unbanned_at
+    /// IS NULL`), backed by the partial "active" index. Distinct by definition
+    /// (one row per ban; we project the user once).
+    pub async fn list_banned_users(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT DISTINCT user_uuid7 FROM user_bans WHERE unbanned_at IS NULL",
+                (),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row.get::<String>(0)?);
+        }
+        Ok(out)
+    }
+
+    /// Every active ban a given moderator issued on/after `since_ms` — the audit
+    /// behind "undo everything this mod did since a date". Backed by the
+    /// `(issuer_uuid7, banned_at)` index.
+    pub async fn active_bans_by_issuer_since(
+        &self,
+        issuer_uuid7: &str,
+        since_ms: i64,
+    ) -> Result<Vec<BanRecord>, Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT ban_id FROM user_bans WHERE issuer_uuid7 = ?1 AND banned_at >= ?2 AND unbanned_at IS NULL ORDER BY banned_at",
+                turso::params![issuer_uuid7, since_ms],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let id: String = row.get(0)?;
+            if let Some(rec) = self.get_ban_record(&id).await? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Timeout a user. Returns the created [`TimeoutRecord`], or `None` when the
+    /// user does not exist.
+    pub async fn timeout_user(
+        &self,
+        req: &TimeoutUserRequest,
+    ) -> Result<Option<TimeoutRecord>, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        if self.get_user_by_uuid(&req.user_uuid7).await?.is_none() {
+            return Ok(None);
+        }
+        let conn = self.conn().await?;
+        let timeout_id = uuid::Uuid::now_v7().to_string();
+        let now = Self::now_ms();
+        let duration_secs = req.duration_secs.max(1);
+        let expires_at = now + (duration_secs as i64) * 1000;
+        let reason = Self::truncate_reason(&req.reason);
+        let source = if req.source.is_empty() {
+            "internal"
+        } else {
+            &req.source
+        };
+        conn.execute(
+            "INSERT INTO user_timeouts (timeout_id, user_uuid7, timeline_event_id, issued_at, issuer_uuid7, reason, platform, channel_id, handle, source, correlation_id, duration_secs, expires_at, removed_at, removed_by_uuid7)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, NULL)",
+            turso::params![
+                timeout_id.clone(),
+                req.user_uuid7.clone(),
+                req.timeline_event_id.clone(),
+                now,
+                req.issuer_uuid7.clone(),
+                reason,
+                req.platform.clone(),
+                req.channel_id.clone(),
+                req.handle.clone(),
+                source,
+                req.correlation_id.clone(),
+                duration_secs as i64,
+                expires_at,
+            ],
+        )
+        .await?;
+        self.get_timeout_record(&timeout_id).await
+    }
+
+    /// Remove a timeout early (empty `timeout_id` = every active timeout for the
+    /// user). Returns the number removed.
+    pub async fn remove_timeout(
+        &self,
+        user_uuid7: &str,
+        issuer_uuid7: &str,
+        timeout_id: &str,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        if self.get_user_by_uuid(user_uuid7).await?.is_none() {
+            return Ok(0);
+        }
+        let conn = self.conn().await?;
+        let now = Self::now_ms();
+        let changed = if timeout_id.is_empty() {
+            conn.execute(
+                "UPDATE user_timeouts SET removed_at = ?3, removed_by_uuid7 = ?4 WHERE user_uuid7 = ?1 AND removed_at IS NULL",
+                turso::params![user_uuid7, now, issuer_uuid7],
+            )
+            .await?
+        } else {
+            conn.execute(
+                "UPDATE user_timeouts SET removed_at = ?3, removed_by_uuid7 = ?4 WHERE timeout_id = ?1 AND user_uuid7 = ?2 AND removed_at IS NULL",
+                turso::params![timeout_id, user_uuid7, now, issuer_uuid7],
+            )
+            .await?
+        };
+        Ok(changed as usize)
+    }
+
+    /// The uuid7 of every user with an active (not removed, not yet expired)
+    /// timeout.
+    pub async fn list_timeouts(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        let now = Self::now_ms();
+        let mut rows = conn
+            .query(
+                "SELECT DISTINCT user_uuid7 FROM user_timeouts WHERE removed_at IS NULL AND expires_at > ?1",
+                turso::params![now],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(row.get::<String>(0)?);
+        }
+        Ok(out)
+    }
+
+    /// Every ban (active or lifted) recorded against a user, oldest first.
+    pub async fn list_bans_for_user(
+        &self,
+        user_uuid7: &str,
+    ) -> Result<Vec<BanRecord>, Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT ban_id FROM user_bans WHERE user_uuid7 = ?1 ORDER BY banned_at",
+                turso::params![user_uuid7],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let id: String = row.get(0)?;
+            if let Some(rec) = self.get_ban_record(&id).await? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every timeout recorded against a user, oldest first.
+    pub async fn list_timeouts_for_user(
+        &self,
+        user_uuid7: &str,
+    ) -> Result<Vec<TimeoutRecord>, Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT timeout_id FROM user_timeouts WHERE user_uuid7 = ?1 ORDER BY issued_at",
+                turso::params![user_uuid7],
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let id: String = row.get(0)?;
+            if let Some(rec) = self.get_timeout_record(&id).await? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read a single ban row into a [`BanRecord`] (`unbanned_at` NULL → 0).
+    async fn get_ban_record(
+        &self,
+        ban_id: &str,
+    ) -> Result<Option<BanRecord>, Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT ban_id, user_uuid7, timeline_event_id, banned_at, issuer_uuid7, reason, platform, channel_id, handle, source, correlation_id, appeals, unbanned_at, unbanned_by_uuid7
+                 FROM user_bans WHERE ban_id = ?1",
+                turso::params![ban_id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let appeals: String = row.get(11)?;
+        let appeals = serde_json::from_str(&appeals).unwrap_or_default();
+        Ok(Some(BanRecord {
+            ban_id: row.get(0)?,
+            user_uuid7: row.get(1)?,
+            timeline_event_id: row.get::<Option<String>>(2)?.unwrap_or_default(),
+            banned_at: row.get(3)?,
+            issuer_uuid7: row.get(4)?,
+            reason: row.get(5)?,
+            platform: row.get(6)?,
+            channel_id: row.get(7)?,
+            handle: row.get(8)?,
+            source: row.get(9)?,
+            correlation_id: row.get::<Option<String>>(10)?.unwrap_or_default(),
+            appeals,
+            unbanned_at: row.get::<Option<i64>>(12)?.unwrap_or(0),
+            unbanned_by_uuid7: row.get::<Option<String>>(13)?.unwrap_or_default(),
+        }))
+    }
+
+    /// Read a single timeout row into a [`TimeoutRecord`] (`removed_at` NULL → 0).
+    async fn get_timeout_record(
+        &self,
+        timeout_id: &str,
+    ) -> Result<Option<TimeoutRecord>, Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT timeout_id, user_uuid7, timeline_event_id, issued_at, issuer_uuid7, reason, platform, channel_id, handle, source, correlation_id, duration_secs, expires_at, removed_at, removed_by_uuid7
+                 FROM user_timeouts WHERE timeout_id = ?1",
+                turso::params![timeout_id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(TimeoutRecord {
+            timeout_id: row.get(0)?,
+            user_uuid7: row.get(1)?,
+            timeline_event_id: row.get::<Option<String>>(2)?.unwrap_or_default(),
+            issued_at: row.get(3)?,
+            issuer_uuid7: row.get(4)?,
+            reason: row.get(5)?,
+            platform: row.get(6)?,
+            channel_id: row.get(7)?,
+            handle: row.get(8)?,
+            source: row.get(9)?,
+            correlation_id: row.get::<Option<String>>(10)?.unwrap_or_default(),
+            duration_secs: row.get::<i64>(11)? as i32,
+            expires_at: row.get(12)?,
+            removed_at: row.get::<Option<i64>>(13)?.unwrap_or(0),
+            removed_by_uuid7: row.get::<Option<String>>(14)?.unwrap_or_default(),
+        }))
+    }
+
     pub async fn list_users(
         &self,
         platform: &str,
         limit: i32,
         offset: i32,
-    ) -> Result<Vec<User>, Box<dyn std::error::Error>> {
-        let conn = self.conn().await?;
+    ) -> Result<Vec<User>, Box<dyn std::error::Error>> {        let conn = self.conn().await?;
         let limit = if limit <= 0 { 100 } else { limit };
         let offset = if offset < 0 { 0 } else { offset };
 
@@ -2150,18 +2621,19 @@ mod tests {
             "0 msgs should be neutral ~0.5, got {fresh}"
         );
 
-        // Gold target: ~20 pts/message → ~20 000 pts at 1000 messages ≈ 0.60.
-        let gold = synthetic_rank(&db, 20_000, 1_000).await;
+        // Gold target under the 10x economy (score_divisor 20000, msg_ref
+        // 10000): 200 000 pts + 10 000 msgs ≈ 0.60.
+        let gold = synthetic_rank(&db, 200_000, 10_000).await;
         assert!(
             (0.58..=0.62).contains(&gold),
-            "20k pts/1000 msgs should be ~0.60 (0.58-0.62), got {gold}"
+            "200k pts/10k msgs should be ~0.60 (0.58-0.62), got {gold}"
         );
 
-        // Upper target: ~45 000 pts at 2300 messages ≈ 0.70.
-        let platinum = synthetic_rank(&db, 45_000, 2_300).await;
+        // Upper target: 450 000 pts + 10 000 msgs ≈ 0.70.
+        let platinum = synthetic_rank(&db, 450_000, 10_000).await;
         assert!(
             (0.68..=0.72).contains(&platinum),
-            "45k pts/2300 msgs should be ~0.70, got {platinum}"
+            "450k pts/10k msgs should be ~0.70, got {platinum}"
         );
     }
 
@@ -2169,24 +2641,24 @@ mod tests {
     async fn activity_bonus_is_no_longer_capped_at_100_messages() {
         let db = temp_db().await;
 
-        // With the old msg_ref=100 both counts saturated; now 1000 msgs must
-        // earn a strictly larger activity bonus than 100 msgs.
-        let at_100 = synthetic_rank(&db, 0, 100).await;
+        // With msg_ref=10000, 10 000 msgs must earn a strictly larger activity
+        // bonus than 1 000 msgs.
         let at_1000 = synthetic_rank(&db, 0, 1_000).await;
+        let at_10000 = synthetic_rank(&db, 0, 10_000).await;
         assert!(
-            at_1000 > at_100,
-            "1000 msgs should outrank 100 msgs, got {at_1000} vs {at_100}"
+            at_10000 > at_1000,
+            "10000 msgs should outrank 1000 msgs, got {at_10000} vs {at_1000}"
         );
         assert!(
-            at_1000 - at_100 > 0.005,
-            "the 100 → 1000 msg step should be a meaningful gain, got {at_1000} - {at_100}"
+            at_10000 - at_1000 > 0.005,
+            "the 1000 → 10000 msg step should be a meaningful gain, got {at_10000} - {at_1000}"
         );
 
-        // It still saturates at msg_ref (1000): 1000 and 5000 msgs are equal.
-        let at_5000 = synthetic_rank(&db, 0, 5_000).await;
+        // It still saturates at msg_ref (10000): 10000 and 50000 msgs are equal.
+        let at_50000 = synthetic_rank(&db, 0, 50_000).await;
         assert!(
-            (at_5000 - at_1000).abs() < 1e-6,
-            "activity must saturate at msg_ref=1000, got {at_5000} vs {at_1000}"
+            (at_50000 - at_10000).abs() < 1e-6,
+            "activity must saturate at msg_ref=10000, got {at_50000} vs {at_10000}"
         );
     }
 
@@ -2256,5 +2728,201 @@ mod tests {
         // A missing user is reported as None, not an error.
         assert!(db.set_block("missing", "x", "{}").await.unwrap().is_none());
         assert!(db.clear_block("missing").await.unwrap().is_none());
+    }
+
+    /// Reproduces the "points gone after a restart" report: does a score UPDATE
+    /// survive the connection being dropped and the DB reopened (as a process
+    /// restart would)?
+    #[tokio::test]
+    async fn score_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("cok_udb_reopen_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+
+        let uid;
+        {
+            let db = UserDatabase::new();
+            db.initialize(&path).await.unwrap();
+            let chan = ChannelRef {
+                platform: "test".into(),
+                channel_id: "c1".into(),
+                handle: "u".into(),
+            };
+            let u = db.add_user("u", Some(&chan)).await.unwrap();
+            uid = u.uuid7;
+            // Positive delta: bumps score AND total_score.
+            db.adjust_score_only(&uid, 42).await.unwrap();
+            assert_eq!(
+                db.get_user_by_uuid(&uid).await.unwrap().unwrap().score,
+                42
+            );
+        } // <-- connection dropped here, simulating shutdown.
+
+        {
+            let db = UserDatabase::new();
+            db.initialize(&path).await.unwrap();
+            let reread = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+            assert_eq!(
+                reread.score, 42,
+                "score UPDATE must survive a reopen (turso UPDATE persistence)"
+            );
+            assert_eq!(reread.total_score, 42);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Bans & timeouts ───────────────────────────────────
+
+    fn ban_req(user: &str, issuer: &str, reason: &str) -> BanUserRequest {        BanUserRequest {
+            user_uuid7: user.to_string(),
+            issuer_uuid7: issuer.to_string(),
+            reason: reason.to_string(),
+            platform: "twitch".to_string(),
+            channel_id: "chan".to_string(),
+            handle: "victim".to_string(),
+            source: "internal".to_string(),
+            timeline_event_id: "evt-1".to_string(),
+            correlation_id: "corr-1".to_string(),
+        }
+    }
+
+    fn timeout_req(user: &str, issuer: &str, duration_secs: i32) -> TimeoutUserRequest {
+        TimeoutUserRequest {
+            user_uuid7: user.to_string(),
+            issuer_uuid7: issuer.to_string(),
+            duration_secs,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ban_then_unban_tracks_the_active_set() {
+        let db = temp_db().await;
+        let mod_id = add(&db, "mod", "cm").await;
+        let victim = add(&db, "victim", "cv").await;
+        assert!(db.list_banned_users().await.unwrap().is_empty());
+
+        let rec = db.ban_user(&ban_req(&victim, &mod_id, "rude")).await.unwrap().unwrap();
+        assert_eq!(rec.user_uuid7, victim);
+        assert_eq!(rec.issuer_uuid7, mod_id);
+        assert_eq!(rec.platform, "twitch");
+        assert_eq!(rec.timeline_event_id, "evt-1");
+        assert_eq!(rec.correlation_id, "corr-1");
+        assert_eq!(rec.unbanned_at, 0, "a fresh ban is active");
+        assert!(rec.banned_at > 0);
+
+        assert_eq!(db.list_banned_users().await.unwrap(), vec![victim.clone()]);
+
+        let lifted = db.unban_user(&victim, &mod_id, "").await.unwrap();
+        assert_eq!(lifted, 1);
+        assert!(db.list_banned_users().await.unwrap().is_empty());
+
+        // Re-ban, then unban by a specific ban id.
+        let second = db.ban_user(&ban_req(&victim, &mod_id, "again")).await.unwrap().unwrap();
+        let lifted2 = db
+            .unban_user(&victim, &mod_id, &second.ban_id)
+            .await
+            .unwrap();
+        assert_eq!(lifted2, 1);
+        assert!(db.list_banned_users().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ban_reason_is_truncated_to_250_chars_and_missing_user_is_none() {
+        let db = temp_db().await;
+        let mod_id = add(&db, "mod", "cm").await;
+        let victim = add(&db, "victim", "cv").await;
+
+        let long = "x".repeat(500);
+        let rec = db
+            .ban_user(&ban_req(&victim, &mod_id, &long))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.reason.chars().count(),
+            UserDatabase::REASON_MAX_CHARS,
+            "reason must be capped at 250 chars"
+        );
+
+        assert!(db.ban_user(&ban_req("missing", &mod_id, "x")).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn appeal_is_appended_to_the_most_recent_active_ban() {
+        let db = temp_db().await;
+        let mod_id = add(&db, "mod", "cm").await;
+        let victim = add(&db, "victim", "cv").await;
+        let ban = db.ban_user(&ban_req(&victim, &mod_id, "rude")).await.unwrap().unwrap();
+
+        let rec = db.appeal_ban(&victim, "", "sorry please").await.unwrap().unwrap();
+        assert_eq!(rec.ban_id, ban.ban_id);
+        assert_eq!(rec.appeals, vec!["sorry please".to_string()]);
+
+        // A second appeal stacks; an explicit ban id works too.
+        let rec2 = db
+            .appeal_ban(&victim, &ban.ban_id, "really sorry")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec2.appeals.len(), 2);
+
+        // A user with no active ban cannot appeal.
+        assert!(db.appeal_ban(&mod_id, "", "nope").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn timeout_is_listed_and_removed_early() {
+        let db = temp_db().await;
+        let mod_id = add(&db, "mod", "cm").await;
+        let victim = add(&db, "victim", "cv").await;
+
+        let to = db.timeout_user(&timeout_req(&victim, &mod_id, 60)).await.unwrap().unwrap();
+        assert_eq!(to.duration_secs, 60);
+        assert!(to.expires_at > to.issued_at);
+        assert_eq!(to.removed_at, 0, "a fresh timeout is active");
+
+        assert_eq!(db.list_timeouts().await.unwrap(), vec![victim.clone()]);
+
+        let removed = db.remove_timeout(&victim, &mod_id, "").await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(db.list_timeouts().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn issuer_audit_returns_only_that_mods_active_bans_since_a_date() {
+        let db = temp_db().await;
+        let mod_a = add(&db, "moda", "ca").await;
+        let mod_b = add(&db, "modb", "cb").await;
+        let v1 = add(&db, "v1", "c1").await;
+        let v2 = add(&db, "v2", "c2").await;
+
+        let ban_a1 = db.ban_user(&ban_req(&v1, &mod_a, "a")).await.unwrap().unwrap();
+        let ban_b = db.ban_user(&ban_req(&v2, &mod_b, "b")).await.unwrap().unwrap();
+
+        // Only mod_a's active bans, since before the first ban was issued.
+        let since = ban_a1.banned_at - 1;
+        let mine = db.active_bans_by_issuer_since(&mod_a, since).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].user_uuid7, v1);
+        assert_eq!(mine[0].issuer_uuid7, mod_a);
+
+        // mod_b's own active ban is in the window but attributed to mod_b only.
+        let theirs = db.active_bans_by_issuer_since(&mod_b, since).await.unwrap();
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(theirs[0].user_uuid7, v2);
+        assert_eq!(theirs[0].issuer_uuid7, mod_b);
+
+        // A cutoff after both bans returns nothing for mod_b.
+        assert!(db
+            .active_bans_by_issuer_since(&mod_b, ban_b.banned_at + 1)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Unbanning mod_a's ban removes it from the active audit.
+        db.unban_user(&v1, &mod_a, "").await.unwrap();
+        assert!(db.active_bans_by_issuer_since(&mod_a, since).await.unwrap().is_empty());
     }
 }

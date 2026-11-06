@@ -640,6 +640,63 @@ async fn dispatch(db: &Arc<UserDatabase>, request: &UserDbRequest) -> UserDbResp
                 Err(e) => fail("Increment failed", e.to_string()),
             }
         }
+        user_db_request::Op::BanUser(b) => match db.ban_user(b).await {
+            Ok(Some(record)) => ok_bans(vec![record], "User banned".to_string()),
+            Ok(None) => fail("Ban failed", "User not found"),
+            Err(e) => fail("Ban failed", e.to_string()),
+        },
+        user_db_request::Op::UnbanUser(u) => {
+            match db.unban_user(&u.user_uuid7, &u.issuer_uuid7, &u.ban_id).await {
+                Ok(_) => ok(None, "User unbanned".to_string()),
+                Err(e) => fail("Unban failed", e.to_string()),
+            }
+        }
+        user_db_request::Op::AppealBan(a) => match db.appeal_ban(&a.user_uuid7, &a.ban_id, &a.text).await {
+            Ok(Some(record)) => ok_bans(vec![record], "Appeal filed".to_string()),
+            Ok(None) => fail("Appeal failed", "No active ban to appeal"),
+            Err(e) => fail("Appeal failed", e.to_string()),
+        },
+        user_db_request::Op::ListBannedUsers(_) => match db.list_banned_users().await {
+            Ok(uuids) => ok_banned(uuids, "Banned users listed".to_string()),
+            Err(e) => fail("List banned users failed", e.to_string()),
+        },
+        user_db_request::Op::ListBansByIssuer(r) => {
+            match db
+                .active_bans_by_issuer_since(&r.issuer_uuid7, r.since_ms)
+                .await
+            {
+                Ok(records) => ok_bans(records, "Issuer bans listed".to_string()),
+                Err(e) => fail("List issuer bans failed", e.to_string()),
+            }
+        }
+        user_db_request::Op::ListUserBans(r) => match db.list_bans_for_user(&r.user_uuid7).await {
+            Ok(records) => ok_bans(records, "User bans listed".to_string()),
+            Err(e) => fail("List user bans failed", e.to_string()),
+        },
+        user_db_request::Op::ListUserTimeouts(r) => {
+            match db.list_timeouts_for_user(&r.user_uuid7).await {
+                Ok(records) => ok_timeouts(records, "User timeouts listed".to_string()),
+                Err(e) => fail("List user timeouts failed", e.to_string()),
+            }
+        }
+        user_db_request::Op::TimeoutUser(t) => match db.timeout_user(t).await {
+            Ok(Some(record)) => ok_timeouts(vec![record], "User timed out".to_string()),
+            Ok(None) => fail("Timeout failed", "User not found"),
+            Err(e) => fail("Timeout failed", e.to_string()),
+        },
+        user_db_request::Op::RemoveTimeout(r) => {
+            match db
+                .remove_timeout(&r.user_uuid7, &r.issuer_uuid7, &r.timeout_id)
+                .await
+            {
+                Ok(_) => ok(None, "Timeout removed".to_string()),
+                Err(e) => fail("Remove timeout failed", e.to_string()),
+            }
+        }
+        user_db_request::Op::ListTimeouts(_) => match db.list_timeouts().await {
+            Ok(uuids) => ok_banned(uuids, "Timed-out users listed".to_string()),
+            Err(e) => fail("List timeouts failed", e.to_string()),
+        },
     }
 }
 
@@ -653,6 +710,9 @@ fn ok(user: Option<User>, message: impl Into<String>) -> UserDbResponse {
         value: None,
         values: Vec::new(),
         rating_history: Vec::new(),
+        banned_user_uuids: Vec::new(),
+        bans: Vec::new(),
+        timeouts: Vec::new(),
     }
 }
 
@@ -666,6 +726,9 @@ fn ok_many(users: Vec<User>, message: impl Into<String>) -> UserDbResponse {
         value: None,
         values: Vec::new(),
         rating_history: Vec::new(),
+        banned_user_uuids: Vec::new(),
+        bans: Vec::new(),
+        timeouts: Vec::new(),
     }
 }
 
@@ -679,6 +742,9 @@ fn ok_value(value: proto::UserValueResult, message: impl Into<String>) -> UserDb
         value: Some(value),
         values: Vec::new(),
         rating_history: Vec::new(),
+        banned_user_uuids: Vec::new(),
+        bans: Vec::new(),
+        timeouts: Vec::new(),
     }
 }
 
@@ -692,6 +758,9 @@ fn ok_values(values: Vec<proto::UserValueResult>, message: impl Into<String>) ->
         value: None,
         values,
         rating_history: Vec::new(),
+        banned_user_uuids: Vec::new(),
+        bans: Vec::new(),
+        timeouts: Vec::new(),
     }
 }
 
@@ -708,6 +777,57 @@ fn ok_history(
         value: None,
         values: Vec::new(),
         rating_history: entries,
+        banned_user_uuids: Vec::new(),
+        bans: Vec::new(),
+        timeouts: Vec::new(),
+    }
+}
+
+fn ok_banned(uuids: Vec<String>, message: impl Into<String>) -> UserDbResponse {
+    UserDbResponse {
+        success: true,
+        error: String::new(),
+        user: None,
+        users: Vec::new(),
+        message: message.into(),
+        value: None,
+        values: Vec::new(),
+        rating_history: Vec::new(),
+        banned_user_uuids: uuids,
+        bans: Vec::new(),
+        timeouts: Vec::new(),
+    }
+}
+
+fn ok_bans(bans: Vec<proto::BanRecord>, message: impl Into<String>) -> UserDbResponse {
+    UserDbResponse {
+        success: true,
+        error: String::new(),
+        user: None,
+        users: Vec::new(),
+        message: message.into(),
+        value: None,
+        values: Vec::new(),
+        rating_history: Vec::new(),
+        banned_user_uuids: Vec::new(),
+        bans,
+        timeouts: Vec::new(),
+    }
+}
+
+fn ok_timeouts(timeouts: Vec<proto::TimeoutRecord>, message: impl Into<String>) -> UserDbResponse {
+    UserDbResponse {
+        success: true,
+        error: String::new(),
+        user: None,
+        users: Vec::new(),
+        message: message.into(),
+        value: None,
+        values: Vec::new(),
+        rating_history: Vec::new(),
+        banned_user_uuids: Vec::new(),
+        bans: Vec::new(),
+        timeouts,
     }
 }
 
@@ -721,6 +841,9 @@ fn fail(error: impl Into<String>, detail: impl Into<String>) -> UserDbResponse {
         value: None,
         values: Vec::new(),
         rating_history: Vec::new(),
+        banned_user_uuids: Vec::new(),
+        bans: Vec::new(),
+        timeouts: Vec::new(),
     }
 }
 

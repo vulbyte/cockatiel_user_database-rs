@@ -17,3 +17,5 @@ user_data_backup.db
 
 # Local user-db backups
 *.db.bak-*
+
+/target/

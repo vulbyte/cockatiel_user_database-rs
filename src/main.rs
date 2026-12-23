@@ -46,6 +46,22 @@ const UNBLOCK_RESERVED_KEY: &str = "\u{0}__cockatiel_unblock__";
 /// WriteUserValue handler intercepts it and never stores it as a user value.
 const SET_USERNAME_RESERVED_KEY: &str = "\u{0}__cockatiel_set_username__";
 
+/// TEMPORARY avatar bridge: set a user's `avatar_url` through `WriteUserValue`.
+const SET_AVATAR_RESERVED_KEY: &str = "\u{0}__cockatiel_set_avatar__";
+
+/// TEMPORARY accent-color bridge: set a user's `accent_color` through `WriteUserValue`.
+const SET_ACCENT_RESERVED_KEY: &str = "\u{0}__cockatiel_set_accent__";
+
+/// TEMPORARY primary-color bridge: set a user's `head_background_color` through
+/// `WriteUserValue`.
+const SET_HEAD_BACKGROUND_RESERVED_KEY: &str = "\u{0}__cockatiel_set_head_background__";
+
+/// Per-user module config write bridge: a `WriteUserValue` under this key
+/// deep-merges the JSON patch in `value` into the user's `"user_config"` value.
+/// MUST stay byte-identical to `USER_CONFIG_RESERVED_KEY` in the engine's
+/// `src/user_db_client.rs` and `src/queries.rs`.
+pub const USER_CONFIG_RESERVED_KEY: &str = "\u{0}__cockatiel_user_config__";
+
 /// TEMPORARY bridge (see [`MERGE_RESERVED_KEY`]): run an account merge tunnelled
 /// through a `WriteUserValue` request. Parses the merge JSON, treats an empty
 /// JSON `primary_uuid7` as the request's own `uuid7` (fallback primary), calls
@@ -442,7 +458,7 @@ async fn dispatch(db: &Arc<UserDatabase>, request: &UserDbRequest) -> UserDbResp
         },
         user_db_request::Op::RemoveScore(s) => {
             // NOTE: `RemoveScore` currently routes through `adjust_score(...,
-            // is_commendation = false)`, which only bumps the reprimand counter
+            // is_merit = false)`, which only bumps the demerit counter
             // and does NOT change the score. Whether a "remove score" request
             // should actually subtract from the balance is an open design
             // question; the semantics are deliberately left as-is here.
@@ -472,7 +488,7 @@ async fn dispatch(db: &Arc<UserDatabase>, request: &UserDbRequest) -> UserDbResp
                 .rate_user(
                     &r.giver_uuid7,
                     &r.recipient_uuid7,
-                    r.is_commendation,
+                    r.is_merit,
                     &r.platform,
                     &r.handle,
                     &r.reason,
@@ -584,6 +600,40 @@ async fn dispatch(db: &Arc<UserDatabase>, request: &UserDbRequest) -> UserDbResp
                     Err(e) => fail("Rename failed", e.to_string()),
                 };
             }
+            if wv.key == SET_AVATAR_RESERVED_KEY {
+                return match db.set_avatar(&wv.uuid7, &wv.value).await {
+                    Ok(Some(user)) => ok(Some(user), "Avatar updated".to_string()),
+                    Ok(None) => fail("Avatar failed", "User not found or empty avatar"),
+                    Err(e) => fail("Avatar failed", e.to_string()),
+                };
+            }
+            if wv.key == SET_ACCENT_RESERVED_KEY {
+                return match db.set_accent_color(&wv.uuid7, &wv.value).await {
+                    Ok(Some(user)) => ok(Some(user), "Accent color updated".to_string()),
+                    Ok(None) => fail("Accent color failed", "User not found"),
+                    Err(e) => fail("Accent color failed", e.to_string()),
+                };
+            }
+            if wv.key == SET_HEAD_BACKGROUND_RESERVED_KEY {
+                return match db.set_head_background_color(&wv.uuid7, &wv.value).await {
+                    Ok(Some(user)) => ok(Some(user), "Primary color updated".to_string()),
+                    Ok(None) => fail("Primary color failed", "User not found"),
+                    Err(e) => fail("Primary color failed", e.to_string()),
+                };
+            }
+            if wv.key == USER_CONFIG_RESERVED_KEY {
+                return match db.update_user_config(&wv.uuid7, &wv.value).await {
+                    Ok(Some(merged)) => ok_value(
+                        proto::UserValueResult {
+                            key: "user_config".to_string(),
+                            value: merged,
+                        },
+                        "User config updated".to_string(),
+                    ),
+                    Ok(None) => fail("Update user config failed", "User not found"),
+                    Err(e) => fail("Update user config failed", e.to_string()),
+                };
+            }
             match db.write_user_value(&wv.uuid7, &wv.key, &wv.value).await {
                 Ok(Some(value)) => ok_value(
                     proto::UserValueResult {
@@ -693,10 +743,58 @@ async fn dispatch(db: &Arc<UserDatabase>, request: &UserDbRequest) -> UserDbResp
                 Err(e) => fail("Remove timeout failed", e.to_string()),
             }
         }
-        user_db_request::Op::ListTimeouts(_) => match db.list_timeouts().await {
-            Ok(uuids) => ok_banned(uuids, "Timed-out users listed".to_string()),
+        user_db_request::Op::ListTimeouts(_) => match db.list_active_timeouts().await {
+            Ok(records) => ok_timeouts(records, "Timed-out users listed".to_string()),
             Err(e) => fail("List timeouts failed", e.to_string()),
         },
+        user_db_request::Op::GrantRewards(g) => {
+            match db
+                .grant_rewards(
+                    &g.uuid7,
+                    &g.achievement_ids,
+                    &g.unlock_ids,
+                    &g.unlock_grants,
+                    &g.source,
+                )
+                .await
+            {
+                Ok(outcome) => ok_rewards(outcome, "Rewards granted".to_string()),
+                Err(e) => fail("Grant rewards failed", e.to_string()),
+            }
+        }
+        user_db_request::Op::RecordDonation(r) => {
+            match db.record_donation_ppp(&r.uuid7, r.ppp_micros).await {
+                Ok(Some(user)) => ok(Some(user), "Donation recorded".to_string()),
+                Ok(None) => fail("Record donation failed", "User not found"),
+                Err(e) => fail("Record donation failed", e.to_string()),
+            }
+        }
+        user_db_request::Op::RecordStreamAttendance(r) => {
+            match db
+                .record_stream_attendance(&r.uuid7, &r.stream_uuid7)
+                .await
+            {
+                Ok(Some((user, newly_recorded))) => {
+                    ok_attendance(user, newly_recorded, "Stream attendance recorded".to_string())
+                }
+                Ok(None) => fail("Record attendance failed", "User not found"),
+                Err(e) => fail("Record attendance failed", e.to_string()),
+            }
+        }
+        user_db_request::Op::SetEquipped(r) => {
+            match db.set_equipped(&r.uuid7, &r.slot, &r.unlock_id).await {
+                Ok(Some(state)) => ok_state(state, "Equipped updated".to_string()),
+                Ok(None) => fail("Set equipped failed", "User not found"),
+                Err(e) => fail("Set equipped failed", e.to_string()),
+            }
+        }
+        user_db_request::Op::GetAchievementState(g) => {
+            match db.get_achievement_state(&g.uuid7).await {
+                Ok(Some(state)) => ok_state(state, "Achievement state".to_string()),
+                Ok(None) => fail("Get achievement state failed", "User not found"),
+                Err(e) => fail("Get achievement state failed", e.to_string()),
+            }
+        }
     }
 }
 
@@ -713,6 +811,12 @@ fn ok(user: Option<User>, message: impl Into<String>) -> UserDbResponse {
         banned_user_uuids: Vec::new(),
         bans: Vec::new(),
         timeouts: Vec::new(),
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
 }
 
@@ -729,6 +833,12 @@ fn ok_many(users: Vec<User>, message: impl Into<String>) -> UserDbResponse {
         banned_user_uuids: Vec::new(),
         bans: Vec::new(),
         timeouts: Vec::new(),
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
 }
 
@@ -745,6 +855,12 @@ fn ok_value(value: proto::UserValueResult, message: impl Into<String>) -> UserDb
         banned_user_uuids: Vec::new(),
         bans: Vec::new(),
         timeouts: Vec::new(),
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
 }
 
@@ -761,6 +877,12 @@ fn ok_values(values: Vec<proto::UserValueResult>, message: impl Into<String>) ->
         banned_user_uuids: Vec::new(),
         bans: Vec::new(),
         timeouts: Vec::new(),
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
 }
 
@@ -780,6 +902,12 @@ fn ok_history(
         banned_user_uuids: Vec::new(),
         bans: Vec::new(),
         timeouts: Vec::new(),
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
 }
 
@@ -796,6 +924,12 @@ fn ok_banned(uuids: Vec<String>, message: impl Into<String>) -> UserDbResponse {
         banned_user_uuids: uuids,
         bans: Vec::new(),
         timeouts: Vec::new(),
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
 }
 
@@ -812,6 +946,12 @@ fn ok_bans(bans: Vec<proto::BanRecord>, message: impl Into<String>) -> UserDbRes
         banned_user_uuids: Vec::new(),
         bans,
         timeouts: Vec::new(),
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
 }
 
@@ -828,7 +968,34 @@ fn ok_timeouts(timeouts: Vec<proto::TimeoutRecord>, message: impl Into<String>) 
         banned_user_uuids: Vec::new(),
         bans: Vec::new(),
         timeouts,
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
+}
+
+fn ok_rewards(outcome: db::GrantRewardsOutcome, message: impl Into<String>) -> UserDbResponse {
+    let mut resp = ok(None, message);
+    resp.newly_granted_achievements = outcome.newly_granted_achievements;
+    resp.newly_granted_unlocks = outcome.newly_granted_unlocks;
+    resp
+}
+
+fn ok_attendance(user: User, newly_recorded: bool, message: impl Into<String>) -> UserDbResponse {
+    let mut resp = ok(Some(user), message);
+    resp.newly_recorded = newly_recorded;
+    resp
+}
+
+fn ok_state(state: db::AchievementState, message: impl Into<String>) -> UserDbResponse {
+    let mut resp = ok(None, message);
+    resp.achievements = state.achievements;
+    resp.unlocks = state.unlocks;
+    resp.equipped = state.equipped;
+    resp
 }
 
 fn fail(error: impl Into<String>, detail: impl Into<String>) -> UserDbResponse {
@@ -844,6 +1011,12 @@ fn fail(error: impl Into<String>, detail: impl Into<String>) -> UserDbResponse {
         banned_user_uuids: Vec::new(),
         bans: Vec::new(),
         timeouts: Vec::new(),
+        achievements: Vec::new(),
+        unlocks: Vec::new(),
+        equipped: Vec::new(),
+        newly_granted_achievements: Vec::new(),
+        newly_granted_unlocks: Vec::new(),
+        newly_recorded: false,
     }
 }
 
@@ -1030,5 +1203,70 @@ mod tests {
         let flags: serde_json::Value =
             serde_json::from_str(&resp.user.as_ref().unwrap().flags).unwrap();
         assert!(flags.get("blocked").is_none(), "unblock must clear the key");
+    }
+
+    /// The per-user config bridge deep-merges through `WriteUserValue`, never
+    /// stores the reserved key, and reports the merged config in the value.
+    #[tokio::test]
+    async fn user_config_bridge_merges_without_storing_reserved_key() {
+        let dir = std::env::temp_dir().join(format!("cok_udb_cfg_test_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(UserDatabase::new());
+        db.initialize(&dir.join("t.db")).await.unwrap();
+
+        let chan = proto::ChannelRef {
+            platform: "test".into(),
+            channel_id: "c1".into(),
+            handle: "u".into(),
+        };
+        let uid = db.add_user("u", Some(&chan)).await.unwrap().uuid7;
+
+        let req = |patch: &str| UserDbRequest {
+            auth_token: "t".into(),
+            op: Some(user_db_request::Op::WriteUserValue(
+                proto::UserValueRequest {
+                    uuid7: uid.clone(),
+                    key: USER_CONFIG_RESERVED_KEY.into(),
+                    value: patch.into(),
+                },
+            )),
+        };
+        let resp = dispatch(&db, &req(r#"{"mod_a":{"x":1}}"#)).await;
+        assert!(resp.success, "config bridge must succeed: {}", resp.error);
+        let value = resp.value.as_ref().expect("merged value returned");
+        assert_eq!(value.key, "user_config");
+        assert_eq!(value.value, r#"{"mod_a":{"x":1}}"#);
+
+        let resp = dispatch(&db, &req(r#"{"mod_a":{"x":2,"y":3},"mod_b":{"z":true}}"#)).await;
+        assert!(resp.success, "second merge must succeed: {}", resp.error);
+        assert_eq!(
+            resp.value.as_ref().unwrap().value,
+            r#"{"mod_a":{"x":2,"y":3},"mod_b":{"z":true}}"#
+        );
+        assert!(
+            db.read_user_value(&uid, USER_CONFIG_RESERVED_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "reserved key must never be stored as a user value"
+        );
+
+        let missing = dispatch(
+            &db,
+            &UserDbRequest {
+                auth_token: "t".into(),
+                op: Some(user_db_request::Op::WriteUserValue(
+                    proto::UserValueRequest {
+                        uuid7: "missing".into(),
+                        key: USER_CONFIG_RESERVED_KEY.into(),
+                        value: r#"{"mod_a":{"x":1}}"#.into(),
+                    },
+                )),
+            },
+        )
+        .await;
+        assert!(!missing.success, "missing user must fail");
+        let bad = dispatch(&db, &req("not json")).await;
+        assert!(!bad.success, "malformed patch must fail");
     }
 }

@@ -5,12 +5,82 @@ use tokio::sync::Mutex;
 
 use crate::proto::{
     BanRecord, BanUserRequest, ChannelRef, TimeoutRecord, TimeoutUserRequest, User,
+    UserAchievement, UserBadge, UserEquipped, UserUnlock, UserUnlockGrant,
 };
 
-pub const SCHEMA_VERSION: i32 = 3;
+#[derive(Debug, Clone, Default)]
+pub struct GrantRewardsOutcome {
+    pub newly_granted_achievements: Vec<String>,
+    pub newly_granted_unlocks: Vec<String>,
+}
 
-/// History of commend/reprimand events (giver → recipient), the source of the
-/// 24h reprimand cooldown. All user rating data lives here — centralized and
+#[derive(Debug, Clone, Default)]
+pub struct AchievementState {
+    pub achievements: Vec<UserAchievement>,
+    pub unlocks: Vec<UserUnlock>,
+    pub equipped: Vec<UserEquipped>,
+}
+
+pub const SCHEMA_VERSION: i32 = 8;
+
+/// The presentation palette a new user's `head_background_color` is drawn from,
+/// picked deterministically by a hash of their uuid7.
+const COLOR_PALETTE: [&str; 16] = [
+    "#7c3aed", "#2563eb", "#0891b2", "#059669", "#65a30d", "#ca8a04", "#ea580c", "#dc2626",
+    "#db2777", "#9333ea", "#4f46e5", "#0d9488", "#16a34a", "#b45309", "#c2410c", "#be123c",
+];
+
+/// The message animations a new user may be assigned. `none` is deliberately
+/// excluded from random assignment (a user can still be set to it later).
+const ANIMATIONS: [&str; 6] = [
+    "drift",
+    "slide-left",
+    "slide-right",
+    "slide-up",
+    "fade",
+    "pop",
+];
+
+/// FNV-1a (32-bit) over the given bytes. Small and dependency-free; the project
+/// caps hashes/int maths at 32-bit.
+fn fnv1a(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// A deterministic palette color for a new user, derived from their uuid7.
+fn default_head_background_color(uuid7: &str) -> String {
+    let idx = fnv1a(uuid7.as_bytes()) as usize % COLOR_PALETTE.len();
+    COLOR_PALETTE[idx].to_string()
+}
+
+/// A deterministic animation for a new user, derived from their uuid7. Uses a
+/// differently-seeded hash over the reversed bytes so the animation does not
+/// correlate with the color.
+fn default_message_animation(uuid7: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5 ^ 0x9e37_79b9;
+    for &b in uuid7.as_bytes().iter().rev() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let idx = hash as usize % ANIMATIONS.len();
+    ANIMATIONS[idx].to_string()
+}
+
+fn normalize_lookup_handle(handle: &str) -> String {
+    handle
+        .trim()
+        .trim_start_matches('@')
+        .trim()
+        .to_lowercase()
+}
+
+/// History of merit/demerit events (giver → recipient), the source of the
+/// 24h demerit cooldown. All user rating data lives here — centralized and
 /// searchable (see PLANNING/ROADMAP command-system work).
 const CREATE_RATING_HISTORY: &str = "
 CREATE TABLE IF NOT EXISTS rating_history (
@@ -37,13 +107,21 @@ CREATE TABLE IF NOT EXISTS users (
     is_admin INTEGER NOT NULL DEFAULT 0,
     is_owner INTEGER NOT NULL DEFAULT 0,
     score INTEGER NOT NULL DEFAULT 0,
-    commendations INTEGER NOT NULL DEFAULT 0,
-    reprimands INTEGER NOT NULL DEFAULT 0,
+    merits INTEGER NOT NULL DEFAULT 0,
+    demerits INTEGER NOT NULL DEFAULT 0,
     flags TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     total_score INTEGER NOT NULL DEFAULT 0,
-    messages_sent INTEGER NOT NULL DEFAULT 0
+    messages_sent INTEGER NOT NULL DEFAULT 0,
+    head_background_color TEXT NOT NULL DEFAULT '',
+    message_animation TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    accent_color TEXT NOT NULL DEFAULT '',
+    donation_total_ppp_micros INTEGER NOT NULL DEFAULT 0,
+    streams_attended INTEGER NOT NULL DEFAULT 0,
+    achievement_count INTEGER NOT NULL DEFAULT 0,
+    badge_count INTEGER NOT NULL DEFAULT 0
 )";
 
 const CREATE_CHANNELS: &str = "
@@ -63,6 +141,39 @@ CREATE TABLE IF NOT EXISTS user_values (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (user_uuid7, key)
 )";
+
+const CREATE_ACHIEVEMENTS: &str = "
+CREATE TABLE IF NOT EXISTS user_achievements (
+    user_uuid7 TEXT NOT NULL,
+    achievement_id TEXT NOT NULL,
+    awarded_at INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (user_uuid7, achievement_id)
+);
+CREATE TABLE IF NOT EXISTS user_unlocks (
+    user_uuid7 TEXT NOT NULL,
+    unlock_id TEXT NOT NULL,
+    unlocked_at INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    slot TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (user_uuid7, unlock_id)
+);
+CREATE TABLE IF NOT EXISTS user_equipped (
+    user_uuid7 TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    unlock_id TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_uuid7, slot)
+);
+CREATE TABLE IF NOT EXISTS user_stream_attendance (
+    user_uuid7 TEXT NOT NULL,
+    stream_uuid7 TEXT NOT NULL,
+    first_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (user_uuid7, stream_uuid7)
+);
+CREATE INDEX IF NOT EXISTS idx_user_stream_attendance_user ON user_stream_attendance(user_uuid7);
+";
 
 /// Bans and timeouts: the canonical per-user moderation store. `issuer_uuid7`
 /// is NOT NULL (the acting moderator, or the broadcaster/owner for a native ban
@@ -127,7 +238,7 @@ pub struct UserDatabase {
     /// shares ONE underlying turso connection, so two concurrent `BEGIN`s
     /// would nest (and the second would fail) rather than serialize. Holding
     /// this lock across a transaction makes the check-then-write critical
-    /// sections (reprimand cooldown, user delete) atomic under concurrency.
+    /// sections (demerit cooldown, user delete) atomic under concurrency.
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -140,13 +251,19 @@ pub struct UserDatabase {
 ///
 /// ```text
 /// reputation =
-///     (decayed_commends × w_comm)
+///     (decayed_merits × w_comm)
 ///   + (total_score / score_divisor)
 ///   + min(messages_sent / msg_ref, 1.0) × w_act
-///   - (decayed_reprimands × rep_base)
-///   - (reprimands / max(messages_sent, 1)) × rep_density_w
-/// rank = 1 / (1 + e^(-steepness × reputation))   // sigmoid → [0, 1]
+///   - (decayed_demerits × rep_base)
+///   - (demerits / max(messages_sent, 1)) × rep_density_w
+/// offset = ln((1 - neutral_rank) / neutral_rank)
+/// rank = 1 / (1 + e^(-(steepness × reputation - offset)))   // sigmoid → [0, 1]
 /// ```
+///
+/// A user with neutral (~0) reputation therefore maps to `neutral_rank`
+/// instead of 0.5. The default `neutral_rank = 0.3` leaves more upward room
+/// (new users land on the copper tier). `neutral_rank = 0.5` reproduces the
+/// old offset-0 curve.
 ///
 /// All values are 32-bit (the project caps ints/floats at 32-bit; epoch
 /// timestamps are the documented exception and stay 64-bit).
@@ -160,7 +277,7 @@ pub struct RankConfig {
     /// The weight applied to events in each age bucket. `decay_weights[0]` for
     /// events younger than `decay_boundaries_days[0]`, etc.
     pub decay_weights: Vec<f32>,
-    /// Weight per decayed commendation.
+    /// Weight per decayed merit.
     pub w_comm: f32,
     /// Divisor for the lifetime-score term: `total_score / score_divisor`.
     pub score_divisor: f32,
@@ -168,13 +285,16 @@ pub struct RankConfig {
     pub msg_ref: f32,
     /// Weight of the (capped) activity bonus.
     pub w_act: f32,
-    /// Base penalty per decayed reprimand.
+    /// Base penalty per decayed demerit.
     pub rep_base: f32,
-    /// Harsh lever: multiplies `reprimands / max(messages_sent, 1)` so a
-    /// low-activity user with many reprimands is pushed hard toward 0.
+    /// Harsh lever: multiplies `demerits / max(messages_sent, 1)` so a
+    /// low-activity user with many demerits is pushed hard toward 0.
     pub rep_density_w: f32,
-    /// Sigmoid steepness; larger = more separation around 0.5.
+    /// Sigmoid steepness; larger = more separation around `neutral_rank`.
     pub steepness: f32,
+    /// Rank a user with ~0 reputation starts at (clamped 0.01..=0.99). The
+    /// sigmoid is shifted so `reputation = 0` maps here instead of 0.5.
+    pub neutral_rank: f32,
 }
 
 impl Default for RankConfig {
@@ -191,7 +311,9 @@ impl Default for RankConfig {
             w_act: 2.0,
             rep_base: 1.0,
             rep_density_w: 5.0,
-            steepness: 0.034,
+            steepness: 0.17,
+            // New/neutral users start at 0.3 (copper tier) for more upward room.
+            neutral_rank: 0.3,
         }
     }
 }
@@ -226,8 +348,10 @@ impl RankConfig {
     ///
     /// `score_divisor` and `msg_ref` are divisors and must be finite and
     /// strictly positive; the decay/weight/steepness terms must be finite.
-    /// `steepness` may be 0 (flat 0.5 rank) but a negative or non-finite value
-    /// would invert or destroy the sigmoid, so it falls back to the default.
+    /// `steepness` may be 0 (flat `neutral_rank`) but a negative or non-finite
+    /// value would invert or destroy the sigmoid, so it falls back to the
+    /// default. `neutral_rank` is clamped to 0.01..=0.99 (non-finite falls
+    /// back to the default) so the offset logarithm stays finite.
     /// Non-finite decay weights fall back to the template's mildest weight.
     pub fn sanitize(&mut self) {
         let d = RankConfig::default();
@@ -256,6 +380,13 @@ impl RankConfig {
         self.w_act = finite(self.w_act, d.w_act);
         self.rep_base = finite(self.rep_base, d.rep_base);
         self.rep_density_w = finite(self.rep_density_w, d.rep_density_w);
+        // Keep neutral_rank strictly inside (0, 1) so ln((1-n)/n) is finite;
+        // non-finite values fall back to the default 0.3.
+        self.neutral_rank = if self.neutral_rank.is_finite() {
+            self.neutral_rank.clamp(0.01, 0.99)
+        } else {
+            d.neutral_rank
+        };
         for w in &mut self.decay_weights {
             if !w.is_finite() {
                 *w = d.decay_weights.last().copied().unwrap_or(0.8);
@@ -264,7 +395,7 @@ impl RankConfig {
     }
 }
 
-/// Result of a rating (commend/reprimand) attempt.
+/// Result of a rating (merit/demerit) attempt.
 pub struct RatingOutcome {
     pub applied: bool,
     pub message: String,
@@ -324,6 +455,7 @@ impl UserDatabase {
         // Bans/timeouts: tables + indexes in one batch (same multi-statement
         // reason as rating_history).
         conn.execute_batch(CREATE_BANS_AND_TIMEOUTS).await?;
+        conn.execute_batch(CREATE_ACHIEVEMENTS).await?;
 
         // Migration to schema v2: add `total_score` + `messages_sent`. On an
         // existing v1 database the columns are absent, so `CREATE TABLE IF NOT
@@ -334,6 +466,37 @@ impl UserDatabase {
         // user's lifetime-earned baseline is where their net stood at the
         // migration (future spending never reduces it).
         let cols = self.column_names(&conn).await?;
+        // Migration to schema v5: the old merit/demerit column and history-kind
+        // names are renamed. Add/copy the new counters on legacy databases (the
+        // old columns are left in place because SQLite cannot reliably drop
+        // them) and rewrite any legacy history rows to the new kind values.
+        for (old_col, new_col) in [
+            ("commendations", "merits"),
+            ("reprimands", "demerits"),
+        ] {
+            if cols.contains(&old_col.to_string()) && !cols.contains(&new_col.to_string()) {
+                conn.execute(
+                    &format!("ALTER TABLE users ADD COLUMN {new_col} INTEGER NOT NULL DEFAULT 0"),
+                    (),
+                )
+                .await?;
+                conn.execute(
+                    &format!("UPDATE users SET {new_col} = {old_col}"),
+                    (),
+                )
+                .await?;
+            }
+        }
+        conn.execute(
+            "UPDATE rating_history SET kind = 'merit' WHERE kind = 'commend'",
+            (),
+        )
+        .await?;
+        conn.execute(
+            "UPDATE rating_history SET kind = 'demerit' WHERE kind = 'reprimand'",
+            (),
+        )
+        .await?;
         if !cols.contains(&"total_score".to_string()) {
             conn.execute(
                 "ALTER TABLE users ADD COLUMN total_score INTEGER NOT NULL DEFAULT 0",
@@ -347,6 +510,138 @@ impl UserDatabase {
             conn.execute(
                 "ALTER TABLE users ADD COLUMN messages_sent INTEGER NOT NULL DEFAULT 0",
                 (),
+            )
+            .await?;
+        }
+
+        // Migration to schema v4: per-user presentation metadata. Add each
+        // column if an older db lacks it, then backfill rows that predate the
+        // defaults (a deterministic color + non-`none` animation from uuid7;
+        // avatar stays empty).
+        for col in [
+            "head_background_color",
+            "message_animation",
+            "avatar_url",
+        ] {
+            if !cols.contains(&col.to_string()) {
+                conn.execute(
+                    &format!("ALTER TABLE users ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"),
+                    (),
+                )
+                .await?;
+            }
+        }
+        // Migration to schema v6: optional user accent color.
+        if !cols.contains(&"accent_color".to_string()) {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN accent_color TEXT NOT NULL DEFAULT ''",
+                (),
+            )
+            .await?;
+        }
+        // Migration to schema v7: achievement/donation/attendance counters.
+        if !cols.contains(&"donation_total_ppp_micros".to_string()) {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN donation_total_ppp_micros INTEGER NOT NULL DEFAULT 0",
+                (),
+            )
+            .await?;
+        }
+        if !cols.contains(&"streams_attended".to_string()) {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN streams_attended INTEGER NOT NULL DEFAULT 0",
+                (),
+            )
+            .await?;
+        }
+        // Migration to schema v8: achievement/badge counts on users and
+        // slot/name metadata on unlocks. Backfill counts from the source tables
+        // when the user counter columns are first added.
+        let added_achievement_count = !cols.contains(&"achievement_count".to_string());
+        if added_achievement_count {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN achievement_count INTEGER NOT NULL DEFAULT 0",
+                (),
+            )
+            .await?;
+        }
+        if !cols.contains(&"badge_count".to_string()) {
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN badge_count INTEGER NOT NULL DEFAULT 0",
+                (),
+            )
+            .await?;
+        }
+        let unlock_cols = self.table_column_names(&conn, "user_unlocks").await?;
+        if !unlock_cols.contains(&"slot".to_string()) {
+            conn.execute(
+                "ALTER TABLE user_unlocks ADD COLUMN slot TEXT NOT NULL DEFAULT ''",
+                (),
+            )
+            .await?;
+        }
+        if !unlock_cols.contains(&"name".to_string()) {
+            conn.execute(
+                "ALTER TABLE user_unlocks ADD COLUMN name TEXT NOT NULL DEFAULT ''",
+                (),
+            )
+            .await?;
+        }
+        if added_achievement_count {
+            let mut user_rows = conn.query("SELECT uuid7 FROM users", ()).await?;
+            let mut user_ids = Vec::new();
+            while let Some(row) = user_rows.next().await? {
+                user_ids.push(row.get::<String>(0)?);
+            }
+            for user_id in user_ids {
+                let mut count_rows = conn
+                    .query(
+                        "SELECT COUNT(*) FROM user_achievements WHERE user_uuid7 = ?1",
+                        turso::params![user_id.clone()],
+                    )
+                    .await?;
+                let achievement_count: i64 = match count_rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                };
+                let mut count_rows = conn
+                    .query(
+                        "SELECT COUNT(*) FROM user_unlocks WHERE user_uuid7 = ?1 AND slot = 'badge'",
+                        turso::params![user_id.clone()],
+                    )
+                    .await?;
+                let badge_count: i64 = match count_rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                };
+                conn.execute(
+                    "UPDATE users SET achievement_count = ?1, badge_count = ?2 WHERE uuid7 = ?3",
+                    turso::params![achievement_count, badge_count, user_id],
+                )
+                .await?;
+            }
+        }
+        let pending: Vec<String> = {
+            let mut rows = conn
+                .query(
+                    "SELECT uuid7 FROM users WHERE head_background_color = '' OR message_animation = ''",
+                    (),
+                )
+                .await?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await? {
+                out.push(row.get::<String>(0)?);
+            }
+            out
+        };
+        for uuid7 in pending {
+            conn.execute(
+                "UPDATE users SET head_background_color=?1, message_animation=?2 WHERE uuid7=?3",
+                turso::params![
+                    default_head_background_color(&uuid7),
+                    default_message_animation(&uuid7),
+                    uuid7,
+                ],
             )
             .await?;
         }
@@ -384,7 +679,17 @@ impl UserDatabase {
         &self,
         conn: &turso::Connection,
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let mut rows = conn.query("PRAGMA table_info(users)", ()).await?;
+        self.table_column_names(conn, "users").await
+    }
+
+    async fn table_column_names(
+        &self,
+        conn: &turso::Connection,
+        table: &str,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut rows = conn
+            .query(&format!("PRAGMA table_info({table})"), ())
+            .await?;
         let mut names = Vec::new();
         while let Some(row) = rows.next().await? {
             let name: String = row.get(1).unwrap_or_default();
@@ -466,11 +771,20 @@ impl UserDatabase {
         let conn = self.conn().await?;
         let now = Self::now_ms();
         let uuid7 = uuid::Uuid::now_v7().to_string();
+        let head_background_color = default_head_background_color(&uuid7);
+        let message_animation = default_message_animation(&uuid7);
 
         conn.execute(
-            "INSERT INTO users (uuid7, schema_version, username, flags, created_at, updated_at)
-             VALUES (?1, ?2, ?3, '{}', ?4, ?4)",
-            turso::params![uuid7.clone(), SCHEMA_VERSION, username, now],
+            "INSERT INTO users (uuid7, schema_version, username, flags, created_at, updated_at, head_background_color, message_animation, avatar_url)
+             VALUES (?1, ?2, ?3, '{}', ?4, ?4, ?5, ?6, '')",
+            turso::params![
+                uuid7.clone(),
+                SCHEMA_VERSION,
+                username,
+                now,
+                head_background_color,
+                message_animation,
+            ],
         )
         .await?;
 
@@ -507,30 +821,45 @@ impl UserDatabase {
         handle: &str,
     ) -> Result<Option<User>, Box<dyn std::error::Error>> {
         let conn = self.conn().await?;
+        let target_handle = normalize_lookup_handle(handle);
 
-        // Look up by (platform, channel_id) first.
         let mut rows = conn
             .query(
-                "SELECT user_uuid7 FROM user_channels WHERE platform = ?1 AND channel_id = ?2",
-                turso::params![platform, channel_id],
+                "SELECT user_uuid7, channel_id, handle FROM user_channels WHERE platform = ?1",
+                turso::params![platform],
             )
             .await?;
-        if let Some(row) = rows.next().await? {
+        let mut handle_match: Option<String> = None;
+        while let Some(row) = rows.next().await? {
             let uuid7: String = row.get(0)?;
+            let row_channel_id: String = row.get(1)?;
+            if row_channel_id.eq_ignore_ascii_case(channel_id) {
+                return self.get_user_by_uuid(&uuid7).await;
+            }
+            if handle_match.is_none() && !target_handle.is_empty() {
+                let row_handle: Option<String> = row.get(2).unwrap_or_default();
+                if row_handle
+                    .map(|h| normalize_lookup_handle(&h) == target_handle)
+                    .unwrap_or(false)
+                {
+                    handle_match = Some(uuid7);
+                }
+            }
+        }
+        if let Some(uuid7) = handle_match {
             return self.get_user_by_uuid(&uuid7).await;
         }
 
-        // Fall back to handle lookup.
-        if !handle.is_empty() {
+        if !target_handle.is_empty() {
             let mut rows = conn
-                .query(
-                    "SELECT user_uuid7 FROM user_channels WHERE platform = ?1 AND handle = ?2",
-                    turso::params![platform, handle],
-                )
+                .query("SELECT uuid7, username FROM users", ())
                 .await?;
-            if let Some(row) = rows.next().await? {
+            while let Some(row) = rows.next().await? {
                 let uuid7: String = row.get(0)?;
-                return self.get_user_by_uuid(&uuid7).await;
+                let username: String = row.get(1)?;
+                if normalize_lookup_handle(&username) == target_handle {
+                    return self.get_user_by_uuid(&uuid7).await;
+                }
             }
         }
 
@@ -544,7 +873,7 @@ impl UserDatabase {
         let conn = self.conn().await?;
 
         let mut rows = conn.query(
-            "SELECT uuid7, username, is_sponsor, is_moderator, is_admin, is_owner, score, commendations, reprimands, flags, created_at, updated_at, total_score, messages_sent
+            "SELECT uuid7, username, is_sponsor, is_moderator, is_admin, is_owner, score, merits, demerits, flags, created_at, updated_at, total_score, messages_sent, head_background_color, message_animation, avatar_url, accent_color, donation_total_ppp_micros, streams_attended, achievement_count, badge_count
              FROM users WHERE uuid7 = ?1",
             turso::params![uuid7],
         ).await?;
@@ -557,22 +886,52 @@ impl UserDatabase {
             let is_admin: i64 = row.get(4)?;
             let is_owner: i64 = row.get(5)?;
             let score: i64 = row.get(6)?;
-            let commendations: i64 = row.get(7)?;
-            let reprimands: i64 = row.get(8)?;
+            let merits: i64 = row.get(7)?;
+            let demerits: i64 = row.get(8)?;
             let flags: String = row.get(9)?;
             let created_at: i64 = row.get(10)?;
             let updated_at: i64 = row.get(11)?;
             let total_score: i64 = row.get(12)?;
             let messages_sent: i64 = row.get(13)?;
+            let head_background_color: String = row.get(14)?;
+            let message_animation: String = row.get(15)?;
+            let avatar_url: String = row.get(16)?;
+            let accent_color: String = row.get(17)?;
+            let donation_total_ppp_micros: i64 = row.get(18)?;
+            let streams_attended: i64 = row.get(19)?;
+            let achievement_count: i64 = row.get(20)?;
+            let badge_count: i64 = row.get(21)?;
 
             let channels = self.get_channels(&user_uuid).await?;
+            let mut badge_rows = conn
+                .query(
+                    "SELECT e.slot, e.unlock_id, u.name \
+                     FROM user_equipped e \
+                     LEFT JOIN user_unlocks u \
+                       ON u.user_uuid7 = e.user_uuid7 AND u.unlock_id = e.unlock_id \
+                     WHERE e.user_uuid7 = ?1 AND e.slot LIKE 'badge_%' AND e.unlock_id != '' \
+                     ORDER BY e.slot ASC",
+                    turso::params![user_uuid.clone()],
+                )
+                .await?;
+            let mut badge_shelf = Vec::new();
+            while let Some(row) = badge_rows.next().await? {
+                let slot: String = row.get(0)?;
+                let unlock_id: String = row.get(1)?;
+                let name: Option<String> = row.get(2)?;
+                badge_shelf.push(UserBadge {
+                    slot,
+                    unlock_id,
+                    name: name.unwrap_or_default(),
+                });
+            }
             let rank = self
                 .compute_rank(
                     &user_uuid,
                     score as i32,
                     total_score as i32,
-                    commendations as i32,
-                    reprimands as i32,
+                    merits as i32,
+                    demerits as i32,
                     messages_sent as i32,
                     created_at,
                 )
@@ -586,8 +945,8 @@ impl UserDatabase {
                 is_admin: is_admin != 0,
                 is_owner: is_owner != 0,
                 score: score as i32,
-                commendations: commendations as i32,
-                reprimands: reprimands as i32,
+                merits: merits as i32,
+                demerits: demerits as i32,
                 channels,
                 flags,
                 created_at,
@@ -595,6 +954,15 @@ impl UserDatabase {
                 total_score: total_score as i32,
                 messages_sent: messages_sent as i32,
                 rank,
+                head_background_color,
+                message_animation,
+                avatar_url,
+                accent_color,
+                donation_total_ppp_micros,
+                streams_attended: streams_attended as i32,
+                achievement_count: achievement_count as i32,
+                badge_count: badge_count as i32,
+                badge_shelf,
             }))
         } else {
             Ok(None)
@@ -668,6 +1036,26 @@ impl UserDatabase {
             .await?;
             tx.execute(
                 "DELETE FROM rating_history WHERE recipient_uuid7 = ?1 OR giver_uuid7 = ?1",
+                turso::params![uuid7],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM user_achievements WHERE user_uuid7 = ?1",
+                turso::params![uuid7],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM user_unlocks WHERE user_uuid7 = ?1",
+                turso::params![uuid7],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM user_equipped WHERE user_uuid7 = ?1",
+                turso::params![uuid7],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM user_stream_attendance WHERE user_uuid7 = ?1",
                 turso::params![uuid7],
             )
             .await?;
@@ -746,7 +1134,7 @@ impl UserDatabase {
             let mut rows = tx
                 .query(
                     "SELECT is_sponsor, is_moderator, is_admin, is_owner, score, \
-                     total_score, commendations, reprimands, messages_sent \
+                     total_score, merits, demerits, messages_sent, donation_total_ppp_micros \
                      FROM users WHERE uuid7 = ?1",
                     turso::params![secondary_uuid7],
                 )
@@ -761,9 +1149,10 @@ impl UserDatabase {
             let s_owner: i64 = row.get(3).map_err(|e| e.to_string())?;
             let s_score: i64 = row.get(4).map_err(|e| e.to_string())?;
             let s_total: i64 = row.get(5).map_err(|e| e.to_string())?;
-            let s_comm: i64 = row.get(6).map_err(|e| e.to_string())?;
-            let s_rep: i64 = row.get(7).map_err(|e| e.to_string())?;
+            let s_merit: i64 = row.get(6).map_err(|e| e.to_string())?;
+            let s_demerit: i64 = row.get(7).map_err(|e| e.to_string())?;
             let s_msg: i64 = row.get(8).map_err(|e| e.to_string())?;
+            let s_donation: i64 = row.get(9).map_err(|e| e.to_string())?;
 
             // 2. Move channels. turso rejects INSERT OR IGNORE / ON CONFLICT, so
             //    skip any (platform, channel_id) the primary already has before
@@ -865,7 +1254,185 @@ impl UserDatabase {
             .await
             .map_err(|e| e.to_string())?;
 
+            // 4b. Union achievements: primary's timestamp/source win on collision.
+            let mut rows = tx
+                .query(
+                    "SELECT achievement_id, awarded_at, source FROM user_achievements WHERE user_uuid7 = ?1",
+                    turso::params![secondary_uuid7],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut achievements: Vec<(String, i64, String)> = Vec::new();
+            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                achievements.push((
+                    row.get(0).map_err(|e| e.to_string())?,
+                    row.get(1).map_err(|e| e.to_string())?,
+                    row.get(2).map_err(|e| e.to_string())?,
+                ));
+            }
+            for (achievement_id, awarded_at, source) in achievements {
+                let mut existing = tx
+                    .query(
+                        "SELECT 1 FROM user_achievements WHERE user_uuid7 = ?1 AND achievement_id = ?2",
+                        turso::params![primary_uuid7, achievement_id.clone()],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if existing.next().await.map_err(|e| e.to_string())?.is_none() {
+                    tx.execute(
+                        "INSERT INTO user_achievements (user_uuid7, achievement_id, awarded_at, source) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        turso::params![primary_uuid7, achievement_id, awarded_at, source],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM user_achievements WHERE user_uuid7 = ?1",
+                turso::params![secondary_uuid7],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            // 4c. Union unlocks: primary's timestamp/source win on collision;
+            //     secondary fills in missing slot/name metadata on the collision.
+            let mut rows = tx
+                .query(
+                    "SELECT unlock_id, unlocked_at, source, slot, name FROM user_unlocks WHERE user_uuid7 = ?1",
+                    turso::params![secondary_uuid7],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut unlocks: Vec<(String, i64, String, String, String)> = Vec::new();
+            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                unlocks.push((
+                    row.get(0).map_err(|e| e.to_string())?,
+                    row.get(1).map_err(|e| e.to_string())?,
+                    row.get(2).map_err(|e| e.to_string())?,
+                    row.get(3).map_err(|e| e.to_string())?,
+                    row.get(4).map_err(|e| e.to_string())?,
+                ));
+            }
+            for (unlock_id, unlocked_at, source, slot, name) in unlocks {
+                let mut existing = tx
+                    .query(
+                        "SELECT 1 FROM user_unlocks WHERE user_uuid7 = ?1 AND unlock_id = ?2",
+                        turso::params![primary_uuid7, unlock_id.clone()],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if existing.next().await.map_err(|e| e.to_string())?.is_none() {
+                    tx.execute(
+                        "INSERT INTO user_unlocks (user_uuid7, unlock_id, unlocked_at, source, slot, name) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        turso::params![primary_uuid7, unlock_id, unlocked_at, source, slot, name],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    tx.execute(
+                        "UPDATE user_unlocks SET \
+                         slot = CASE WHEN slot = '' THEN ?3 ELSE slot END, \
+                         name = CASE WHEN name = '' THEN ?4 ELSE name END \
+                         WHERE user_uuid7 = ?1 AND unlock_id = ?2",
+                        turso::params![primary_uuid7, unlock_id, slot, name],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM user_unlocks WHERE user_uuid7 = ?1",
+                turso::params![secondary_uuid7],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            // 4d. Equipped: primary wins per-slot conflict; move the rest.
+            let mut rows = tx
+                .query(
+                    "SELECT slot, unlock_id, updated_at FROM user_equipped WHERE user_uuid7 = ?1",
+                    turso::params![secondary_uuid7],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut equipped: Vec<(String, String, i64)> = Vec::new();
+            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                equipped.push((
+                    row.get(0).map_err(|e| e.to_string())?,
+                    row.get(1).map_err(|e| e.to_string())?,
+                    row.get(2).map_err(|e| e.to_string())?,
+                ));
+            }
+            for (slot, unlock_id, updated_at) in equipped {
+                let mut existing = tx
+                    .query(
+                        "SELECT 1 FROM user_equipped WHERE user_uuid7 = ?1 AND slot = ?2",
+                        turso::params![primary_uuid7, slot.clone()],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if existing.next().await.map_err(|e| e.to_string())?.is_none() {
+                    tx.execute(
+                        "INSERT INTO user_equipped (user_uuid7, slot, unlock_id, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        turso::params![primary_uuid7, slot, unlock_id, updated_at],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM user_equipped WHERE user_uuid7 = ?1",
+                turso::params![secondary_uuid7],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            // 4e. Attendance: union deduped on (user_uuid7, stream_uuid7).
+            let mut rows = tx
+                .query(
+                    "SELECT stream_uuid7, first_seen_at FROM user_stream_attendance WHERE user_uuid7 = ?1",
+                    turso::params![secondary_uuid7],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut attendance: Vec<(String, i64)> = Vec::new();
+            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                attendance.push((
+                    row.get(0).map_err(|e| e.to_string())?,
+                    row.get(1).map_err(|e| e.to_string())?,
+                ));
+            }
+            for (stream_uuid7, first_seen_at) in attendance {
+                let mut existing = tx
+                    .query(
+                        "SELECT 1 FROM user_stream_attendance WHERE user_uuid7 = ?1 AND stream_uuid7 = ?2",
+                        turso::params![primary_uuid7, stream_uuid7.clone()],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if existing.next().await.map_err(|e| e.to_string())?.is_none() {
+                    tx.execute(
+                        "INSERT INTO user_stream_attendance (user_uuid7, stream_uuid7, first_seen_at) \
+                         VALUES (?1, ?2, ?3)",
+                        turso::params![primary_uuid7, stream_uuid7, first_seen_at],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM user_stream_attendance WHERE user_uuid7 = ?1",
+                turso::params![secondary_uuid7],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
             // 5-7. Sum counters, optionally rename and copy roles, in one write.
+            // streams_attended is recomputed from the deduped attendance rows to
+            // avoid double-counting shared streams; donation totals sum.""
             let final_username = match username {
                 Some(u) if !u.is_empty() => u.to_string(),
                 _ => primary_username,
@@ -875,12 +1442,24 @@ impl UserDatabase {
             } else {
                 (p_sponsor, p_mod, p_admin, p_owner)
             };
+            let mut count_rows = tx
+                .query(
+                    "SELECT COUNT(*) FROM user_stream_attendance WHERE user_uuid7 = ?1",
+                    turso::params![primary_uuid7],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let streams_attended: i64 = match count_rows.next().await.map_err(|e| e.to_string())? {
+                Some(row) => row.get(0).map_err(|e| e.to_string())?,
+                None => 0,
+            };
             tx.execute(
                 "UPDATE users SET username = ?1, is_sponsor = ?2, is_moderator = ?3, \
                  is_admin = ?4, is_owner = ?5, score = score + ?6, \
-                 total_score = total_score + ?7, commendations = commendations + ?8, \
-                 reprimands = reprimands + ?9, messages_sent = messages_sent + ?10, \
-                 updated_at = ?11 WHERE uuid7 = ?12",
+                 total_score = total_score + ?7, merits = merits + ?8, \
+                 demerits = demerits + ?9, messages_sent = messages_sent + ?10, \
+                 donation_total_ppp_micros = donation_total_ppp_micros + ?11, \
+                 streams_attended = ?12, updated_at = ?13 WHERE uuid7 = ?14",
                 turso::params![
                     final_username,
                     sponsor,
@@ -889,12 +1468,44 @@ impl UserDatabase {
                     owner,
                     s_score,
                     s_total,
-                    s_comm,
-                    s_rep,
+                    s_merit,
+                    s_demerit,
                     s_msg,
+                    s_donation,
+                    streams_attended,
                     Self::now_ms(),
                     primary_uuid7,
                 ],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            // Recompute derived achievement/badge counters from the merged tables.
+            let mut count_rows = tx
+                .query(
+                    "SELECT COUNT(*) FROM user_achievements WHERE user_uuid7 = ?1",
+                    turso::params![primary_uuid7],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let achievement_count: i64 = match count_rows.next().await.map_err(|e| e.to_string())? {
+                Some(row) => row.get(0).map_err(|e| e.to_string())?,
+                None => 0,
+            };
+            let mut count_rows = tx
+                .query(
+                    "SELECT COUNT(*) FROM user_unlocks WHERE user_uuid7 = ?1 AND slot = 'badge'",
+                    turso::params![primary_uuid7],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let badge_count: i64 = match count_rows.next().await.map_err(|e| e.to_string())? {
+                Some(row) => row.get(0).map_err(|e| e.to_string())?,
+                None => 0,
+            };
+            tx.execute(
+                "UPDATE users SET achievement_count = ?1, badge_count = ?2 WHERE uuid7 = ?3",
+                turso::params![achievement_count, badge_count, primary_uuid7],
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -927,24 +1538,24 @@ impl UserDatabase {
         &self,
         uuid7: &str,
         delta: i32,
-        is_commendation: bool,
+        is_merit: bool,
     ) -> Result<Option<User>, Box<dyn std::error::Error>> {
         let _guard = self.write_lock.lock().await;
         let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
             return Ok(None);
         };
 
-        if is_commendation {
-            // A commendation earns score: it bumps the spendable score, the
-            // lifetime total, and the commendations counter.
+        if is_merit {
+            // A merit earns score: it bumps the spendable score, the
+            // lifetime total, and the merits counter.
             user.score = user.score.saturating_add(delta);
             user.total_score = user.total_score.saturating_add(delta);
-            user.commendations = user.commendations.saturating_add(1);
+            user.merits = user.merits.saturating_add(1);
         } else {
-            // A reprimand is a slap on the wrist: it records the reprimand
+            // A demerit is a slap on the wrist: it records the demerit
             // counter and the history event (which feeds the user's rank) but
             // NEVER touches score or total_score.
-            user.reprimands = user.reprimands.saturating_add(1);
+            user.demerits = user.demerits.saturating_add(1);
         }
         user.updated_at = Self::now_ms();
         self.persist_user(&user).await?;
@@ -953,7 +1564,7 @@ impl UserDatabase {
     }
 
     /// Score-only adjustment: changes `score` by `delta` WITHOUT incrementing the
-    /// `commendations`/`reprimands` counters (which track human ratings) and
+    /// `merits`/`demerits` counters (which track human ratings) and
     /// WITHOUT the 24h rating cooldown. Used by the automated scorer so real
     /// configured deltas apply without corrupting the rating counters.
     pub async fn adjust_score_only(
@@ -1032,19 +1643,19 @@ impl UserDatabase {
     ///
     /// ```text
     /// reputation =
-    ///     (decayed_commends × w_comm)
+    ///     (decayed_merits × w_comm)
     ///   + (total_score / score_divisor)
     ///   + min(messages_sent / msg_ref, 1.0) × w_act
-    ///   - (decayed_reprimands × rep_base)
-    ///   - (reprimands / max(messages_sent, 1)) × rep_density_w
+    ///   - (decayed_demerits × rep_base)
+    ///   - (demerits / max(messages_sent, 1)) × rep_density_w
     /// rank = 1 / (1 + e^(-steepness × reputation))
     /// ```
     ///
-    /// Commendations, lifetime score and message activity drive the rank UP;
-    /// reprimands drive it down, and the density term
-    /// (`reprimands / max(messages_sent, 1)`) is the harsh lever — a
-    /// low-activity user with many reprimands is crushed toward 0, while a
-    /// high-activity user with a few reprimands is barely touched. Account age
+    /// Merits, lifetime score and message activity drive the rank UP;
+    /// demerits drive it down, and the density term
+    /// (`demerits / max(messages_sent, 1)`) is the harsh lever — a
+    /// low-activity user with many demerits is crushed toward 0, while a
+    /// high-activity user with a few demerits is barely touched. Account age
     /// is de-emphasised (decay weights are near-flat and never reach 0). The
     /// 0-1 number is for logic; tier NAMES are a display concern derived from
     /// the root `rank_chart.json`.
@@ -1054,8 +1665,8 @@ impl UserDatabase {
         uuid7: &str,
         _score: i32,
         total_score: i32,
-        _commendations: i32,
-        reprimands: i32,
+        _merits: i32,
+        demerits: i32,
         messages_sent: i32,
         _created_at: i64,
     ) -> f32 {
@@ -1073,8 +1684,8 @@ impl UserDatabase {
         // Decayed event counts from rating_history. `.ok()` drops the non-Send
         // error type immediately so this future stays Send (the connection
         // itself is Send).
-        let mut commend_weighted = 0.0_f32;
-        let mut reprimand_weighted = 0.0_f32;
+        let mut merit_weighted = 0.0_f32;
+        let mut demerit_weighted = 0.0_f32;
         let conn = self.conn().await.ok();
         if let Some(conn) = conn {
             if let Ok(mut rows) = conn
@@ -1089,8 +1700,8 @@ impl UserDatabase {
                     let ts: i64 = row.get(1).unwrap_or(0);
                     let w = cfg.weight_for_age(age_days(ts));
                     match kind.as_str() {
-                        "commend" => commend_weighted += w,
-                        "reprimand" => reprimand_weighted += w,
+                        "merit" => merit_weighted += w,
+                        "demerit" => demerit_weighted += w,
                         _ => {}
                     }
                 }
@@ -1100,15 +1711,18 @@ impl UserDatabase {
         // Reputation (can be negative). Account age is NOT a divisor here —
         // standing comes from what the user has earned, not how old they are.
         let messages = messages_sent.max(1) as f32;
-        let reputation = (commend_weighted * cfg.w_comm)
+        let reputation = (merit_weighted * cfg.w_comm)
             + (total_score as f32 / cfg.score_divisor)
             + ((messages / cfg.msg_ref).min(1.0) * cfg.w_act)
-            - (reprimand_weighted * cfg.rep_base)
-            - ((reprimands as f32 / messages) * cfg.rep_density_w);
+            - (demerit_weighted * cfg.rep_base)
+            - ((demerits as f32 / messages) * cfg.rep_density_w);
 
-        // Sigmoid → [0, 1]. A neutral user (no ratings, modest activity) sits
-        // near 0.5; deep negative reputation → ~0; strong positive → ~1.
-        let e = reputation * cfg.steepness;
+        // Sigmoid shifted by `offset = ln((1 - neutral_rank) / neutral_rank)`
+        // so reputation 0 maps to `neutral_rank` (default 0.3) instead of 0.5:
+        // deep negative reputation → ~0; strong positive → ~1.
+        let neutral = cfg.neutral_rank.clamp(0.01, 0.99);
+        let offset = ((1.0 - neutral) / neutral).ln();
+        let e = reputation * cfg.steepness - offset;
         if e >= 0.0 {
             1.0 / (1.0 + (-e).exp())
         } else {
@@ -1118,7 +1732,7 @@ impl UserDatabase {
         }
     }
 
-    /// A user's rating history: every commend/reprimand event with giver, date
+    /// A user's rating history: every merit/demerit event with giver, date
     /// and reason. Returns EVERYTHING on record (the caller decides how much to
     /// show); only the rank calculation restricts itself to the decay window.
     pub async fn get_rating_history(
@@ -1163,32 +1777,32 @@ impl UserDatabase {
         Ok(out)
     }
 
-    /// Commend or reprimand a user. For a REPRIMAND the 24h cooldown is
-    /// enforced atomically: the history row is inserted only when no reprimand
+    /// Merit or demerit a user. For a DEMERIT the 24h cooldown is
+    /// enforced atomically: the history row is inserted only when no demerit
     /// from the same giver to this recipient exists within the last 24 hours.
     /// The check and the insert run inside one IMMEDIATE transaction, and
     /// `write_lock` serializes transactions (every clone of this service shares
     /// one underlying connection, so without the lock two `BEGIN`s would nest
-    /// rather than serialize). Concurrent reprimands therefore cannot both
-    /// pass the check. Commends are unlimited.
+    /// rather than serialize). Concurrent demerits therefore cannot both
+    /// pass the check. Merits are unlimited.
     pub async fn rate_user(
         &self,
         giver_uuid7: &str,
         recipient_uuid7: &str,
-        is_commendation: bool,
+        is_merit: bool,
         platform: &str,
         handle: &str,
         reason: &str,
     ) -> Result<RatingOutcome, Box<dyn std::error::Error>> {
         let now = Self::now_ms();
-        let kind = if is_commendation {
-            "commend"
+        let kind = if is_merit {
+            "merit"
         } else {
-            "reprimand"
+            "demerit"
         };
         let id = uuid::Uuid::now_v7().to_string();
 
-        if is_commendation {
+        if is_merit {
             let conn = self.conn().await?;
             conn.execute(
                 "INSERT INTO rating_history (uuid7, giver_uuid7, recipient_uuid7, kind, platform, handle, reason, created_at)
@@ -1208,7 +1822,7 @@ impl UserDatabase {
                 let mut rows = tx
                     .query(
                         "SELECT 1 FROM rating_history
-                         WHERE giver_uuid7 = ?1 AND recipient_uuid7 = ?2 AND kind = 'reprimand'
+                         WHERE giver_uuid7 = ?1 AND recipient_uuid7 = ?2 AND kind = 'demerit'
                            AND created_at > ?3 LIMIT 1",
                         turso::params![giver_uuid7, recipient_uuid7, now - 86400000],
                     )
@@ -1233,7 +1847,7 @@ impl UserDatabase {
                     return Ok(RatingOutcome {
                         applied: false,
                         message: format!(
-                            "reprimand cooldown: you already reprimanded {} within the last 24 hours",
+                            "demerit cooldown: you already demerited {} within the last 24 hours",
                             handle
                         ),
                     });
@@ -1245,7 +1859,7 @@ impl UserDatabase {
             }
         }
 
-        self.adjust_score(recipient_uuid7, 1, is_commendation)
+        self.adjust_score(recipient_uuid7, 1, is_merit)
             .await?;
         Ok(RatingOutcome {
             applied: true,
@@ -1312,6 +1926,68 @@ impl UserDatabase {
             return Ok(None);
         };
         user.username = username.to_string();
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
+        self.get_user_by_uuid(uuid7).await
+    }
+
+    pub async fn set_avatar(
+        &self,
+        uuid7: &str,
+        avatar_url: &str,
+    ) -> Result<Option<User>, Box<dyn std::error::Error>> {
+        let avatar_url = avatar_url.trim();
+        if avatar_url.is_empty() {
+            return Ok(None);
+        }
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        if user.avatar_url == avatar_url {
+            return Ok(Some(user));
+        }
+        user.avatar_url = avatar_url.to_string();
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
+        self.get_user_by_uuid(uuid7).await
+    }
+
+    pub async fn set_accent_color(
+        &self,
+        uuid7: &str,
+        accent_color: &str,
+    ) -> Result<Option<User>, Box<dyn std::error::Error>> {
+        let accent_color = accent_color.trim();
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        if user.accent_color == accent_color {
+            return Ok(Some(user));
+        }
+        user.accent_color = accent_color.to_string();
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
+        self.get_user_by_uuid(uuid7).await
+    }
+
+    /// Set the user's primary/user-info colour (`head_background_color`). Empty
+    /// clears it back to the theme/default fallback.
+    pub async fn set_head_background_color(
+        &self,
+        uuid7: &str,
+        head_background_color: &str,
+    ) -> Result<Option<User>, Box<dyn std::error::Error>> {
+        let head_background_color = head_background_color.trim();
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        if user.head_background_color == head_background_color {
+            return Ok(Some(user));
+        }
+        user.head_background_color = head_background_color.to_string();
         user.updated_at = Self::now_ms();
         self.persist_user(&user).await?;
         self.get_user_by_uuid(uuid7).await
@@ -1404,8 +2080,8 @@ impl UserDatabase {
         conn.execute("DELETE FROM users WHERE uuid7 = ?1", turso::params![uuid7])
             .await?;
         conn.execute(
-            "INSERT INTO users (uuid7, schema_version, username, is_sponsor, is_moderator, is_admin, is_owner, score, commendations, reprimands, flags, created_at, updated_at, total_score, messages_sent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO users (uuid7, schema_version, username, is_sponsor, is_moderator, is_admin, is_owner, score, merits, demerits, flags, created_at, updated_at, total_score, messages_sent, head_background_color, message_animation, avatar_url, accent_color, donation_total_ppp_micros, streams_attended, achievement_count, badge_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             turso::params![
                 user.uuid7,
                 SCHEMA_VERSION as i64,
@@ -1415,13 +2091,21 @@ impl UserDatabase {
                 user.is_admin as i64,
                 user.is_owner as i64,
                 user.score as i64,
-                user.commendations as i64,
-                user.reprimands as i64,
+                user.merits as i64,
+                user.demerits as i64,
                 flags,
                 user.created_at,
                 Self::now_ms(),
                 user.total_score as i64,
                 user.messages_sent as i64,
+                user.head_background_color,
+                user.message_animation,
+                user.avatar_url,
+                user.accent_color,
+                user.donation_total_ppp_micros,
+                user.streams_attended as i64,
+                user.achievement_count as i64,
+                user.badge_count as i64,
             ],
         )
         .await?;
@@ -1442,8 +2126,8 @@ impl UserDatabase {
         )
         .await?;
         conn.execute(
-            "INSERT INTO users (uuid7, schema_version, username, is_sponsor, is_moderator, is_admin, is_owner, score, commendations, reprimands, flags, created_at, updated_at, total_score, messages_sent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO users (uuid7, schema_version, username, is_sponsor, is_moderator, is_admin, is_owner, score, merits, demerits, flags, created_at, updated_at, total_score, messages_sent, head_background_color, message_animation, avatar_url, accent_color, donation_total_ppp_micros, streams_attended, achievement_count, badge_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             turso::params![
                 user.uuid7.clone(),
                 SCHEMA_VERSION as i64,
@@ -1453,13 +2137,21 @@ impl UserDatabase {
                 user.is_admin as i64,
                 user.is_owner as i64,
                 user.score as i64,
-                user.commendations as i64,
-                user.reprimands as i64,
+                user.merits as i64,
+                user.demerits as i64,
                 user.flags.clone(),
                 user.created_at,
                 user.updated_at,
                 user.total_score as i64,
                 user.messages_sent as i64,
+                user.head_background_color.clone(),
+                user.message_animation.clone(),
+                user.avatar_url.clone(),
+                user.accent_color.clone(),
+                user.donation_total_ppp_micros,
+                user.streams_attended as i64,
+                user.achievement_count as i64,
+                user.badge_count as i64,
             ],
         )
         .await?;
@@ -1576,6 +2268,47 @@ impl UserDatabase {
             out.push((key, value));
         }
         Ok(out)
+    }
+
+    /// Deep-merge a JSON patch into the user's `"user_config"` value.
+    ///
+    /// Objects merge recursively, `null` deletes a key, arrays/scalars replace.
+    /// Empty module objects are pruned and keys are canonically sorted so the
+    /// stored JSON is deterministic. Serialized under `write_lock` so two
+    /// modules patching the same user cannot lose each other's updates.
+    pub async fn update_user_config(
+        &self,
+        uuid7: &str,
+        patch_json: &str,
+    ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        if self.get_user_by_uuid(uuid7).await?.is_none() {
+            return Ok(None);
+        }
+
+        let existing = self
+            .read_user_value(uuid7, "user_config")
+            .await?
+            .unwrap_or_else(|| "{}".to_string());
+        let mut merged = match serde_json::from_str::<serde_json::Value>(&existing) {
+            Ok(serde_json::Value::Object(map)) => map,
+            Ok(_) => return Err("stored user_config is not a JSON object".into()),
+            Err(e) => return Err(format!("invalid stored user_config: {}", e).into()),
+        };
+
+        let patch = match serde_json::from_str::<serde_json::Value>(patch_json) {
+            Ok(serde_json::Value::Object(map)) => map,
+            Ok(_) => return Err("user_config patch must be a JSON object".into()),
+            Err(e) => return Err(format!("invalid user_config patch: {}", e).into()),
+        };
+
+        merge_config_object(&mut merged, &patch);
+        prune_empty_config_objects(&mut merged);
+        let canonical = canonicalize_config_value(&serde_json::Value::Object(merged));
+        let serialized = serde_json::to_string(&canonical)?;
+        self.write_user_value(uuid7, "user_config", &serialized)
+            .await?;
+        Ok(Some(serialized))
     }
 
     // ── Bans & timeouts ───────────────────────────────────
@@ -1833,6 +2566,7 @@ impl UserDatabase {
 
     /// The uuid7 of every user with an active (not removed, not yet expired)
     /// timeout.
+    #[allow(dead_code)]
     pub async fn list_timeouts(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let conn = self.conn().await?;
         let now = Self::now_ms();
@@ -1845,6 +2579,31 @@ impl UserDatabase {
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             out.push(row.get::<String>(0)?);
+        }
+        Ok(out)
+    }
+
+    /// Every active (not removed, not yet expired) timeout record, oldest first.
+    pub async fn list_active_timeouts(
+        &self,
+    ) -> Result<Vec<TimeoutRecord>, Box<dyn std::error::Error>> {
+        let conn = self.conn().await?;
+        let now = Self::now_ms();
+        let mut rows = conn
+            .query(
+                "SELECT timeout_id FROM user_timeouts WHERE removed_at IS NULL AND expires_at > ?1 ORDER BY issued_at",
+                turso::params![now],
+            )
+            .await?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await? {
+            ids.push(row.get::<String>(0)?);
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(rec) = self.get_timeout_record(&id).await? {
+                out.push(rec);
+            }
         }
         Ok(out)
     }
@@ -1964,6 +2723,289 @@ impl UserDatabase {
         }))
     }
 
+    // ── Achievements, unlocks, stats ─────────────────────
+
+    pub async fn grant_rewards(
+        &self,
+        uuid7: &str,
+        achievement_ids: &[String],
+        unlock_ids: &[String],
+        unlock_grants: &[UserUnlockGrant],
+        source: &str,
+    ) -> Result<GrantRewardsOutcome, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        let mut conn = self.conn().await?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await?;
+
+        let result: Result<GrantRewardsOutcome, Box<dyn std::error::Error + Send + Sync>> =
+            async {
+                {
+                    let mut user = tx
+                        .query(
+                            "SELECT 1 FROM users WHERE uuid7 = ?1",
+                            turso::params![uuid7],
+                        )
+                        .await?;
+                    if user.next().await?.is_none() {
+                        return Err("user not found".into());
+                    }
+                }
+                let now = Self::now_ms();
+                let mut outcome = GrantRewardsOutcome::default();
+                for achievement_id in achievement_ids {
+                    let mut existing = tx
+                        .query(
+                            "SELECT 1 FROM user_achievements WHERE user_uuid7 = ?1 AND achievement_id = ?2",
+                            turso::params![uuid7, achievement_id.clone()],
+                        )
+                        .await?;
+                    if existing.next().await?.is_none() {
+                        tx.execute(
+                            "INSERT INTO user_achievements (user_uuid7, achievement_id, awarded_at, source) \
+                             VALUES (?1, ?2, ?3, ?4)",
+                            turso::params![uuid7, achievement_id.clone(), now, source],
+                        )
+                        .await?;
+                        outcome.newly_granted_achievements.push(achievement_id.clone());
+                    }
+                }
+                for grant in unlock_grants {
+                    let mut existing = tx
+                        .query(
+                            "SELECT 1 FROM user_unlocks WHERE user_uuid7 = ?1 AND unlock_id = ?2",
+                            turso::params![uuid7, grant.unlock_id.clone()],
+                        )
+                        .await?;
+                    if existing.next().await?.is_none() {
+                        tx.execute(
+                            "INSERT INTO user_unlocks (user_uuid7, unlock_id, unlocked_at, source, slot, name) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            turso::params![
+                                uuid7,
+                                grant.unlock_id.clone(),
+                                now,
+                                source,
+                                grant.slot.clone(),
+                                grant.name.clone(),
+                            ],
+                        )
+                        .await?;
+                        outcome
+                            .newly_granted_unlocks
+                            .push(grant.unlock_id.clone());
+                    }
+                }
+                for unlock_id in unlock_ids {
+                    let mut existing = tx
+                        .query(
+                            "SELECT 1 FROM user_unlocks WHERE user_uuid7 = ?1 AND unlock_id = ?2",
+                            turso::params![uuid7, unlock_id.clone()],
+                        )
+                        .await?;
+                    if existing.next().await?.is_none() {
+                        tx.execute(
+                            "INSERT INTO user_unlocks (user_uuid7, unlock_id, unlocked_at, source, slot, name) \
+                             VALUES (?1, ?2, ?3, ?4, '', '')",
+                            turso::params![uuid7, unlock_id.clone(), now, source],
+                        )
+                        .await?;
+                        outcome.newly_granted_unlocks.push(unlock_id.clone());
+                    }
+                }
+                let mut count_rows = tx
+                    .query(
+                        "SELECT COUNT(*) FROM user_achievements WHERE user_uuid7 = ?1",
+                        turso::params![uuid7],
+                    )
+                    .await?;
+                let achievement_count: i64 = match count_rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                };
+                let mut count_rows = tx
+                    .query(
+                        "SELECT COUNT(*) FROM user_unlocks WHERE user_uuid7 = ?1 AND slot = 'badge'",
+                        turso::params![uuid7],
+                    )
+                    .await?;
+                let badge_count: i64 = match count_rows.next().await? {
+                    Some(row) => row.get(0)?,
+                    None => 0,
+                };
+                tx.execute(
+                    "UPDATE users SET achievement_count = ?1, badge_count = ?2 WHERE uuid7 = ?3",
+                    turso::params![achievement_count, badge_count, uuid7],
+                )
+                .await?;
+                Ok(outcome)
+            }
+            .await;
+
+        match result {
+            Ok(outcome) => {
+                tx.commit().await?;
+                Ok(outcome)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn record_donation_ppp(
+        &self,
+        uuid7: &str,
+        ppp_micros: i64,
+    ) -> Result<Option<User>, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        let delta = ppp_micros.max(0);
+        user.donation_total_ppp_micros = user.donation_total_ppp_micros.saturating_add(delta);
+        user.updated_at = Self::now_ms();
+        self.persist_user(&user).await?;
+        self.get_user_by_uuid(uuid7).await
+    }
+
+    pub async fn record_stream_attendance(
+        &self,
+        uuid7: &str,
+        stream_uuid7: &str,
+    ) -> Result<Option<(User, bool)>, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        let Some(mut user) = self.get_user_by_uuid(uuid7).await? else {
+            return Ok(None);
+        };
+        let conn = self.conn().await?;
+        let mut existing = conn
+            .query(
+                "SELECT 1 FROM user_stream_attendance WHERE user_uuid7 = ?1 AND stream_uuid7 = ?2",
+                turso::params![uuid7, stream_uuid7],
+            )
+            .await?;
+        let already = existing.next().await?.is_some();
+        if !already {
+            let now = Self::now_ms();
+            conn.execute(
+                "INSERT INTO user_stream_attendance (user_uuid7, stream_uuid7, first_seen_at) \
+                 VALUES (?1, ?2, ?3)",
+                turso::params![uuid7, stream_uuid7, now],
+            )
+            .await?;
+            user.streams_attended = user.streams_attended.saturating_add(1);
+            user.updated_at = now;
+            self.persist_user(&user).await?;
+        }
+        let updated = self
+            .get_user_by_uuid(uuid7)
+            .await?
+            .ok_or("user not found")?;
+        Ok(Some((updated, !already)))
+    }
+
+    pub async fn set_equipped(
+        &self,
+        uuid7: &str,
+        slot: &str,
+        unlock_id: &str,
+    ) -> Result<Option<AchievementState>, Box<dyn std::error::Error>> {
+        let _guard = self.write_lock.lock().await;
+        if self.get_user_by_uuid(uuid7).await?.is_none() {
+            return Ok(None);
+        }
+        let mut conn = self.conn().await?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await?;
+        let result: Result<(), turso::Error> = async {
+            tx.execute(
+                "DELETE FROM user_equipped WHERE user_uuid7 = ?1 AND slot = ?2",
+                turso::params![uuid7, slot],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO user_equipped (user_uuid7, slot, unlock_id, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                turso::params![uuid7, slot, unlock_id, Self::now_ms()],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => tx.commit().await?,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(Box::new(e));
+            }
+        }
+        self.get_achievement_state(uuid7).await
+    }
+
+    pub async fn get_achievement_state(
+        &self,
+        uuid7: &str,
+    ) -> Result<Option<AchievementState>, Box<dyn std::error::Error>> {
+        if self.get_user_by_uuid(uuid7).await?.is_none() {
+            return Ok(None);
+        }
+        let conn = self.conn().await?;
+        let mut state = AchievementState::default();
+
+        let mut rows = conn
+            .query(
+                "SELECT achievement_id, awarded_at, source FROM user_achievements \
+                 WHERE user_uuid7 = ?1 ORDER BY awarded_at ASC, achievement_id ASC",
+                turso::params![uuid7],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            state.achievements.push(UserAchievement {
+                achievement_id: row.get(0)?,
+                awarded_at: row.get(1)?,
+                source: row.get(2)?,
+            });
+        }
+
+        let mut rows = conn
+            .query(
+                "SELECT unlock_id, unlocked_at, source, slot, name FROM user_unlocks \
+                 WHERE user_uuid7 = ?1 ORDER BY unlocked_at ASC, unlock_id ASC",
+                turso::params![uuid7],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            state.unlocks.push(UserUnlock {
+                unlock_id: row.get(0)?,
+                unlocked_at: row.get(1)?,
+                source: row.get(2)?,
+                slot: row.get(3)?,
+                name: row.get(4)?,
+            });
+        }
+
+        let mut rows = conn
+            .query(
+                "SELECT slot, unlock_id, updated_at FROM user_equipped \
+                 WHERE user_uuid7 = ?1 ORDER BY slot ASC",
+                turso::params![uuid7],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            state.equipped.push(UserEquipped {
+                slot: row.get(0)?,
+                unlock_id: row.get(1)?,
+                updated_at: row.get(2)?,
+            });
+        }
+
+        Ok(Some(state))
+    }
+
     pub async fn list_users(
         &self,
         platform: &str,
@@ -2006,6 +3048,61 @@ impl UserDatabase {
         Ok(users)
     }
 }
+fn merge_config_object(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, patch_value) in patch {
+        if patch_value.is_null() {
+            base.remove(key);
+            continue;
+        }
+        if let serde_json::Value::Object(patch_obj) = patch_value {
+            if let Some(serde_json::Value::Object(base_obj)) = base.get_mut(key) {
+                merge_config_object(base_obj, patch_obj);
+                continue;
+            }
+        }
+        base.insert(key.clone(), patch_value.clone());
+    }
+}
+
+fn prune_empty_config_objects(map: &mut serde_json::Map<String, serde_json::Value>) {
+    let keys: Vec<String> = map.keys().cloned().collect();
+    for key in keys {
+        let remove = match map.get_mut(&key) {
+            Some(serde_json::Value::Object(child)) => {
+                prune_empty_config_objects(child);
+                child.is_empty()
+            }
+            _ => false,
+        };
+        if remove {
+            map.remove(&key);
+        }
+    }
+}
+
+fn canonicalize_config_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                if let Some(child) = map.get(key) {
+                    out.insert(key.clone(), canonicalize_config_value(child));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items.iter().map(canonicalize_config_value).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2028,7 +3125,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reprimand_cooldown_blocks_second_within_24h() {
+    async fn find_user_by_channel_case_insensitive_and_username_fallback() {
+        let db = temp_db().await;
+        let chan = ChannelRef {
+            platform: "discord".into(),
+            channel_id: "chan-1".into(),
+            handle: "friz_isdum".into(),
+        };
+        let frizeq = db.add_user("@Friezeq", Some(&chan)).await.unwrap().uuid7;
+
+        let by_id = db
+            .find_user_by_channel("discord", "CHAN-1", "nope")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_id.uuid7, frizeq);
+
+        let by_handle = db
+            .find_user_by_channel("discord", "missing", "FRIZ_ISDUM")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_handle.uuid7, frizeq);
+
+        let by_handle_at = db
+            .find_user_by_channel("discord", "missing", "@Friz_Isdum")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_handle_at.uuid7, frizeq);
+
+        let by_username = db
+            .find_user_by_channel("discord", "missing", "@friezeq")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_username.uuid7, frizeq);
+
+        let by_username_no_at = db
+            .find_user_by_channel("discord", "missing", "friezeq")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_username_no_at.uuid7, frizeq);
+
+        assert!(db
+            .find_user_by_channel("twitch", "missing", "friz_isdum")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn find_user_by_channel_ignores_other_platform_channels() {
+        let db = temp_db().await;
+        let twitch_chan = ChannelRef {
+            platform: "twitch".into(),
+            channel_id: "t1".into(),
+            handle: "shared".into(),
+        };
+        db.add_user("twitch_user", Some(&twitch_chan))
+            .await
+            .unwrap();
+        let discord_chan = ChannelRef {
+            platform: "discord".into(),
+            channel_id: "d1".into(),
+            handle: "other".into(),
+        };
+        let discord_user = db
+            .add_user("@Shared", Some(&discord_chan))
+            .await
+            .unwrap()
+            .uuid7;
+
+        let found = db
+            .find_user_by_channel("discord", "missing", "shared")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.uuid7, discord_user);
+    }
+
+    #[tokio::test]
+    async fn demerit_cooldown_blocks_second_within_24h() {
         let db = temp_db().await;
         let giver = add(&db, "giver", "cg").await;
         let target = add(&db, "target", "ct").await;
@@ -2037,20 +3216,20 @@ mod tests {
             .rate_user(&giver, &target, false, "test", "target", "rude")
             .await
             .unwrap();
-        assert!(first.applied, "first reprimand should apply");
+        assert!(first.applied, "first demerit should apply");
 
-        // Second reprimand from the same giver -> denied by the 24h cooldown.
+        // Second demerit from the same giver -> denied by the 24h cooldown.
         let second = db
             .rate_user(&giver, &target, false, "test", "target", "still rude")
             .await
             .unwrap();
         assert!(
             !second.applied,
-            "second reprimand within 24h must be denied"
+            "second demerit within 24h must be denied"
         );
         assert!(second.message.contains("24 hours"));
 
-        // A DIFFERENT giver may still reprimand the same target (recipient unlimited).
+        // A DIFFERENT giver may still demerit the same target (recipient unlimited).
         let giver2 = add(&db, "giver2", "cg2").await;
         let other = db
             .rate_user(&giver2, &target, false, "test", "target", "also rude")
@@ -2058,31 +3237,31 @@ mod tests {
             .unwrap();
         assert!(
             other.applied,
-            "a different giver may reprimand the same recipient"
+            "a different giver may demerit the same recipient"
         );
 
-        // Commend is unlimited (same giver, same target, no cooldown).
-        let comm = db
+        // Merit is unlimited (same giver, same target, no cooldown).
+        let merit = db
             .rate_user(&giver, &target, true, "test", "target", "nice")
             .await
             .unwrap();
-        assert!(comm.applied, "commend should always apply");
-        let comm2 = db
+        assert!(merit.applied, "merit should always apply");
+        let merit2 = db
             .rate_user(&giver, &target, true, "test", "target", "nice again")
             .await
             .unwrap();
-        assert!(comm2.applied, "commend is unlimited");
+        assert!(merit2.applied, "merit is unlimited");
 
-        // Counters reflect it: 2 reprimands (no score change) + 2 commends (each
+        // Counters reflect it: 2 demerits (no score change) + 2 merits (each
         // +1 score AND +1 total_score).
         let t = db.get_user_by_uuid(&target).await.unwrap().unwrap();
         assert_eq!(
             t.score, 2,
-            "reprimands must not reduce score; 2 commends earn +2"
+            "demerits must not reduce score; 2 merits earn +2"
         );
-        assert_eq!(t.total_score, 2, "commends also bump lifetime total");
-        assert_eq!(t.reprimands, 2);
-        assert_eq!(t.commendations, 2);
+        assert_eq!(t.total_score, 2, "merits also bump lifetime total");
+        assert_eq!(t.demerits, 2);
+        assert_eq!(t.merits, 2);
     }
 
     #[tokio::test]
@@ -2127,7 +3306,7 @@ mod tests {
                     username TEXT NOT NULL, is_sponsor INTEGER NOT NULL DEFAULT 0,
                     is_moderator INTEGER NOT NULL DEFAULT 0, is_admin INTEGER NOT NULL DEFAULT 0,
                     is_owner INTEGER NOT NULL DEFAULT 0, score INTEGER NOT NULL DEFAULT 0,
-                    commendations INTEGER NOT NULL DEFAULT 0, reprimands INTEGER NOT NULL DEFAULT 0,
+                    merits INTEGER NOT NULL DEFAULT 0, demerits INTEGER NOT NULL DEFAULT 0,
                     flags TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
                 )",
                 (),
@@ -2149,6 +3328,10 @@ mod tests {
             "total_score backfilled from existing score"
         );
         assert_eq!(u.messages_sent, 0);
+        assert_eq!(u.donation_total_ppp_micros, 0);
+        assert_eq!(u.streams_attended, 0);
+        assert_eq!(u.achievement_count, 0);
+        assert_eq!(u.badge_count, 0);
         assert_eq!(u.score, 77);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2173,40 +3356,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reprimands_do_not_reduce_score_but_feed_rank() {
+    async fn demerits_do_not_reduce_score_but_feed_rank() {
         let db = temp_db().await;
         let giver = add(&db, "giver", "cg").await;
         let target = add(&db, "target", "ct").await;
 
-        // A reprimand: counter + history event, NO score change.
+        // A demerit: counter + history event, NO score change.
         db.rate_user(&giver, &target, false, "test", "target", "spoilers")
             .await
             .unwrap();
         let t = db.get_user_by_uuid(&target).await.unwrap().unwrap();
-        assert_eq!(t.reprimands, 1);
-        assert_eq!(t.score, 0, "reprimand must not reduce score");
+        assert_eq!(t.demerits, 1);
+        assert_eq!(t.score, 0, "demerit must not reduce score");
 
-        // A commendation: score + total + history.
+        // A merit: score + total + history.
         db.rate_user(&giver, &target, true, "test", "target", "nice")
             .await
             .unwrap();
         let t = db.get_user_by_uuid(&target).await.unwrap().unwrap();
-        assert_eq!(t.commendations, 1);
+        assert_eq!(t.merits, 1);
         assert_eq!(t.score, 1);
         assert_eq!(t.total_score, 1);
 
-        // Rank on the 0-1 scale. The commend (+1, weight 1.0) and reprimand
+        // Rank on the 0-1 scale. The merit (+1, weight 1.0) and demerit
         // (−1, weight 1.0) cancel in the base terms, but the density lever
-        // (reprimands / max(messages_sent,1) × rep_density_w) pushes a
-        // zero-message user who got reprimanded below neutral 0.5.
+        // (demerits / max(messages_sent,1) × rep_density_w) pushes a
+        // zero-message user who got demerited below neutral 0.3.
         assert!(
             (0.0..1.0).contains(&t.rank),
             "rank must be in [0,1], got {}",
             t.rank
         );
         assert!(
-            t.rank < 0.5,
-            "low-activity reprimanded user should sit below neutral, got {}",
+            t.rank < 0.3,
+            "low-activity demerited user should sit below neutral 0.3, got {}",
             t.rank
         );
     }
@@ -2403,10 +3586,10 @@ mod tests {
             before_p.total_score + before_s.total_score
         );
         assert_eq!(
-            after.commendations,
-            before_p.commendations + before_s.commendations
+            after.merits,
+            before_p.merits + before_s.merits
         );
-        assert_eq!(after.reprimands, before_p.reprimands + before_s.reprimands);
+        assert_eq!(after.demerits, before_p.demerits + before_s.demerits);
         assert_eq!(
             after.messages_sent,
             before_p.messages_sent + before_s.messages_sent
@@ -2520,7 +3703,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_reprimands_apply_at_most_once() {
+    async fn concurrent_demerits_apply_at_most_once() {
         let db = std::sync::Arc::new(temp_db().await);
         let giver = add(&db, "giver", "cg").await;
         let target = add(&db, "target", "ct").await;
@@ -2543,15 +3726,15 @@ mod tests {
                 applied += 1;
             }
         }
-        assert_eq!(applied, 1, "exactly one concurrent reprimand may apply");
+        assert_eq!(applied, 1, "exactly one concurrent demerit may apply");
 
         let t = db.get_user_by_uuid(&target).await.unwrap().unwrap();
-        assert_eq!(t.reprimands, 1);
+        assert_eq!(t.demerits, 1);
         let history = db
-            .get_rating_history(&target, "reprimand", 100, 0)
+            .get_rating_history(&target, "demerit", 100, 0)
             .await
             .unwrap();
-        assert_eq!(history.len(), 1, "only one reprimand history row may exist");
+        assert_eq!(history.len(), 1, "only one demerit history row may exist");
     }
 
     #[test]
@@ -2565,6 +3748,7 @@ mod tests {
             rep_base: f32::NAN,
             rep_density_w: f32::INFINITY,
             decay_weights: vec![f32::NAN, 0.5],
+            neutral_rank: f32::NAN,
             ..Default::default()
         };
         cfg.sanitize();
@@ -2577,6 +3761,7 @@ mod tests {
         assert_eq!(cfg.w_act, d.w_act);
         assert_eq!(cfg.rep_base, d.rep_base);
         assert_eq!(cfg.rep_density_w, d.rep_density_w);
+        assert_eq!(cfg.neutral_rank, d.neutral_rank);
         assert!(cfg.decay_weights.iter().all(|w| w.is_finite()));
         assert_eq!(cfg.decay_weights[1], 0.5, "finite weights are preserved");
     }
@@ -2614,27 +3799,85 @@ mod tests {
     async fn rank_economy_hits_tier_targets() {
         let db = temp_db().await;
 
-        // A brand-new user (0 messages, 0 score) sits at neutral ~0.5.
+        // A brand-new user (0 messages, 0 score) sits at neutral 0.3.
         let fresh = synthetic_rank(&db, 0, 0).await;
         assert!(
-            (fresh - 0.5).abs() < 0.01,
-            "0 msgs should be neutral ~0.5, got {fresh}"
+            (fresh - 0.3).abs() < 0.01,
+            "0 msgs should be neutral ~0.3, got {fresh}"
         );
 
-        // Gold target under the 10x economy (score_divisor 20000, msg_ref
-        // 10000): 200 000 pts + 10 000 msgs ≈ 0.60.
-        let gold = synthetic_rank(&db, 200_000, 10_000).await;
+        // Established-user target under the 10x economy (score_divisor 20000,
+        // msg_ref 10000, steepness 0.17) with the neutral_rank=0.3 offset:
+        // 200k pts + 10k msgs ≈ 0.77 (Tony ~174k pts + 6.5k msgs ≈ 0.73).
+        let established = synthetic_rank(&db, 200_000, 10_000).await;
         assert!(
-            (0.58..=0.62).contains(&gold),
-            "200k pts/10k msgs should be ~0.60 (0.58-0.62), got {gold}"
+            (0.75..=0.79).contains(&established),
+            "200k pts/10k msgs should be ~0.77 (0.75-0.79), got {established}"
         );
 
-        // Upper target: 450 000 pts + 10 000 msgs ≈ 0.70.
-        let platinum = synthetic_rank(&db, 450_000, 10_000).await;
+        // Upper target: 450k pts + 10k msgs ≈ 0.965.
+        let top = synthetic_rank(&db, 450_000, 10_000).await;
         assert!(
-            (0.68..=0.72).contains(&platinum),
-            "450k pts/10k msgs should be ~0.70, got {platinum}"
+            (0.95..=0.98).contains(&top),
+            "450k pts/10k msgs should be ~0.965 (0.95-0.98), got {top}"
         );
+
+        // Strong positive reputation approaches 1, deep negative approaches 0.
+        let huge = synthetic_rank(&db, 10_000_000, 10_000).await;
+        assert!(huge > 0.99, "strong positive should be near 1, got {huge}");
+        let penalized = db
+            .compute_rank("penalized", 0, 0, 0, 50, 1, 0)
+            .await;
+        assert!(
+            penalized < 0.01,
+            "deep negative reputation should be near 0, got {penalized}"
+        );
+    }
+
+    #[tokio::test]
+    async fn neutral_rank_config_shifts_baseline_and_reloads() {
+        let dir = std::env::temp_dir().join(format!("cok_udb_neutral_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"neutral_rank": 0.5}"#,
+        )
+        .unwrap();
+
+        let db = UserDatabase::new();
+        db.reload_config(&dir);
+        let old_curve = synthetic_rank(&db, 0, 0).await;
+        assert!(
+            (old_curve - 0.5).abs() < 0.01,
+            "neutral_rank 0.5 reproduces old ~0.5 baseline, got {old_curve}"
+        );
+
+        // Hot reload picks up a changed neutral_rank.
+        std::fs::write(dir.join("config.json"), r#"{"neutral_rank": 0.3}"#).unwrap();
+        db.reload_config(&dir);
+        let new_curve = synthetic_rank(&db, 0, 0).await;
+        assert!(
+            (new_curve - 0.3).abs() < 0.01,
+            "reload should pick up neutral_rank 0.3, got {new_curve}"
+        );
+
+        // Out-of-range values are clamped; non-finite falls back to default.
+        let mut cfg = RankConfig {
+            neutral_rank: 0.0,
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.neutral_rank, 0.01);
+        cfg.neutral_rank = 5.0;
+        cfg.sanitize();
+        assert_eq!(cfg.neutral_rank, 0.99);
+
+        // A config file missing the key backfills/uses the 0.3 default.
+        std::fs::write(dir.join("config.json"), r#"{"steepness": 0.11}"#).unwrap();
+        let loaded = RankConfig::load(&dir);
+        assert_eq!(loaded.neutral_rank, 0.3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2678,6 +3921,68 @@ mod tests {
             flags["theme"], "dark",
             "turso UPDATE must persist the flags column"
         );
+    }
+
+    #[tokio::test]
+    async fn add_user_assigns_presentation_defaults() {
+        let db = temp_db().await;
+        let u = db.add_user("styled", None).await.unwrap();
+        assert!(
+            COLOR_PALETTE.contains(&u.head_background_color.as_str()),
+            "color must come from the palette, got {}",
+            u.head_background_color
+        );
+        assert!(
+            ANIMATIONS.contains(&u.message_animation.as_str()),
+            "animation must be a non-`none` preset, got {}",
+            u.message_animation
+        );
+        assert!(u.avatar_url.is_empty(), "avatar defaults to empty");
+    }
+
+    #[test]
+    fn presentation_hash_is_deterministic_and_spreads() {
+        let uuid = "0190a3c4-1111-7222-8333-444455556666";
+        // Same uuid7 -> same values every time.
+        assert_eq!(
+            default_head_background_color(uuid),
+            default_head_background_color(uuid)
+        );
+        assert_eq!(
+            default_message_animation(uuid),
+            default_message_animation(uuid)
+        );
+
+        // Different uuids should spread across the palettes, not collapse.
+        let colors: std::collections::HashSet<String> = (0..32)
+            .map(|i| default_head_background_color(&format!("user-{i}")))
+            .collect();
+        assert!(colors.len() > 1, "color hash should spread across the palette");
+        let anims: std::collections::HashSet<String> = (0..32)
+            .map(|i| default_message_animation(&format!("user-{i}")))
+            .collect();
+        assert!(anims.len() > 1, "animation hash should spread across presets");
+    }
+
+    #[tokio::test]
+    async fn presentation_fields_survive_flag_writes() {
+        let db = temp_db().await;
+        let uid = add(&db, "styled", "cs").await;
+        let before = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+
+        // update_flags uses persist_user (DELETE+INSERT); the fields must stay.
+        db.update_flags(&uid, r#"{"theme":"dark"}"#).await.unwrap();
+        let after = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        assert_eq!(after.head_background_color, before.head_background_color);
+        assert_eq!(after.message_animation, before.message_animation);
+        assert_eq!(after.avatar_url, before.avatar_url);
+
+        // write_flags (the block path) must preserve them too.
+        db.write_flags(&uid, r#"{"blocked":true}"#).await.unwrap();
+        let after = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        assert_eq!(after.head_background_color, before.head_background_color);
+        assert_eq!(after.message_animation, before.message_animation);
+        assert_eq!(after.avatar_url, before.avatar_url);
     }
 
     #[tokio::test]
@@ -2924,5 +4229,635 @@ mod tests {
         // Unbanning mod_a's ban removes it from the active audit.
         db.unban_user(&v1, &mod_a, "").await.unwrap();
         assert!(db.active_bans_by_issuer_since(&mod_a, since).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn grant_rewards_is_idempotent_and_requires_user() {
+        let db = temp_db().await;
+        let uid = add(&db, "u", "c").await;
+
+        let first = db
+            .grant_rewards(
+                &uid,
+                &["a1".into(), "a2".into()],
+                &["u1".into()],
+                &[],
+                "src",
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.newly_granted_achievements, vec!["a1", "a2"]);
+        assert_eq!(first.newly_granted_unlocks, vec!["u1"]);
+
+        let second = db
+            .grant_rewards(
+                &uid,
+                &["a1".into(), "a3".into()],
+                &["u1".into(), "u2".into()],
+                &[],
+                "src2",
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.newly_granted_achievements, vec!["a3"]);
+        assert_eq!(second.newly_granted_unlocks, vec!["u2"]);
+
+        let state = db.get_achievement_state(&uid).await.unwrap().unwrap();
+        assert_eq!(state.achievements.len(), 3);
+        assert_eq!(state.unlocks.len(), 2);
+        let a1 = state
+            .achievements
+            .iter()
+            .find(|a| a.achievement_id == "a1")
+            .unwrap();
+        assert_eq!(a1.source, "src");
+
+        assert!(db
+            .grant_rewards("missing", &["a".into()], &[], &[], "s")
+            .await
+            .is_err());
+        assert!(db.get_achievement_state("missing").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn donation_and_attendance_are_idempotent() {
+        let db = temp_db().await;
+        let uid = add(&db, "u", "c").await;
+
+        let u = db.record_donation_ppp(&uid, 500).await.unwrap().unwrap();
+        assert_eq!(u.donation_total_ppp_micros, 500);
+        let u = db.record_donation_ppp(&uid, -200).await.unwrap().unwrap();
+        assert_eq!(u.donation_total_ppp_micros, 500, "negative clamped to 0");
+        let u = db.record_donation_ppp(&uid, 250).await.unwrap().unwrap();
+        assert_eq!(u.donation_total_ppp_micros, 750);
+        let u = db
+            .record_donation_ppp(&uid, i64::MAX)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(u.donation_total_ppp_micros, i64::MAX, "saturating add");
+        assert!(db
+            .record_donation_ppp("missing", 10)
+            .await
+            .unwrap()
+            .is_none());
+
+        let (u, newly) = db
+            .record_stream_attendance(&uid, "stream-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(newly);
+        assert_eq!(u.streams_attended, 1);
+        let (u, newly) = db
+            .record_stream_attendance(&uid, "stream-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!newly);
+        assert_eq!(u.streams_attended, 1);
+        let (u, newly) = db
+            .record_stream_attendance(&uid, "stream-2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(newly);
+        assert_eq!(u.streams_attended, 2);
+        assert!(db
+            .record_stream_attendance("missing", "stream-1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn set_equipped_sets_and_clears_to_blank() {
+        let db = temp_db().await;
+        let uid = add(&db, "u", "c").await;
+
+        let state = db
+            .set_equipped(&uid, "hat", "unlock-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.equipped.len(), 1);
+        assert_eq!(state.equipped[0].slot, "hat");
+        assert_eq!(state.equipped[0].unlock_id, "unlock-1");
+
+        let state = db
+            .set_equipped(&uid, "hat", "")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.equipped.len(), 1);
+        assert_eq!(state.equipped[0].slot, "hat");
+        assert_eq!(state.equipped[0].unlock_id, "");
+        assert!(db
+            .set_equipped("missing", "hat", "x")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_user_removes_achievement_data() {
+        let db = temp_db().await;
+        let uid = add(&db, "u", "c").await;
+        db.grant_rewards(
+            &uid,
+            &["a1".into()],
+            &[],
+            &[UserUnlockGrant {
+                unlock_id: "u1".into(),
+                slot: "badge".into(),
+                name: "Badge".into(),
+            }],
+            "src",
+        )
+        .await
+        .unwrap();
+        db.set_equipped(&uid, "hat", "u1").await.unwrap();
+        db.record_stream_attendance(&uid, "s1").await.unwrap();
+        db.record_donation_ppp(&uid, 100).await.unwrap();
+        let before = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        assert_eq!(before.achievement_count, 1);
+        assert_eq!(before.badge_count, 1);
+
+        assert!(db.delete_user(&uid).await.unwrap());
+        assert!(db.get_user_by_uuid(&uid).await.unwrap().is_none());
+        assert!(db.get_achievement_state(&uid).await.unwrap().is_none());
+
+        let conn = db.conn().await.unwrap();
+        for table in [
+            "user_achievements",
+            "user_unlocks",
+            "user_equipped",
+            "user_stream_attendance",
+        ] {
+            let mut rows = conn
+                .query(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE user_uuid7 = ?1"),
+                    turso::params![uid.clone()],
+                )
+                .await
+                .unwrap();
+            let n: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+            assert_eq!(n, 0, "{table} rows for the deleted user must be gone");
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_users_unions_achievement_data_and_stats() {
+        let db = temp_db().await;
+        let primary = add(&db, "primary", "cp").await;
+        let secondary = add(&db, "secondary", "cs").await;
+
+        db.grant_rewards(
+            &primary,
+            &["a1".into()],
+            &["u1".into()],
+            &[],
+            "primary",
+        )
+        .await
+        .unwrap();
+        db.grant_rewards(
+            &secondary,
+            &["a1".into(), "a2".into()],
+            &[],
+            &[
+                UserUnlockGrant {
+                    unlock_id: "u1".into(),
+                    slot: "badge".into(),
+                    name: "Secondary Badge".into(),
+                },
+                UserUnlockGrant {
+                    unlock_id: "u2".into(),
+                    slot: "badge".into(),
+                    name: "Second Badge".into(),
+                },
+            ],
+            "secondary",
+        )
+        .await
+        .unwrap();
+        db.set_equipped(&primary, "hat", "u1").await.unwrap();
+        db.set_equipped(&secondary, "hat", "u2").await.unwrap();
+        db.set_equipped(&secondary, "cape", "u2").await.unwrap();
+
+        db.record_stream_attendance(&primary, "shared")
+            .await
+            .unwrap();
+        db.record_stream_attendance(&primary, "p-only")
+            .await
+            .unwrap();
+        db.record_stream_attendance(&secondary, "shared")
+            .await
+            .unwrap();
+        db.record_stream_attendance(&secondary, "s-only")
+            .await
+            .unwrap();
+
+        db.record_donation_ppp(&primary, 100).await.unwrap();
+        db.record_donation_ppp(&secondary, 250).await.unwrap();
+
+        db.merge_users(&primary, &secondary, None, false)
+            .await
+            .unwrap();
+
+        let after = db.get_user_by_uuid(&primary).await.unwrap().unwrap();
+        assert_eq!(after.donation_total_ppp_micros, 350);
+        assert_eq!(after.streams_attended, 3, "deduped attendance count");
+        assert_eq!(after.achievement_count, 2);
+        assert_eq!(after.badge_count, 2);
+
+        let state = db.get_achievement_state(&primary).await.unwrap().unwrap();
+        let mut achievement_ids: Vec<_> = state
+            .achievements
+            .iter()
+            .map(|a| a.achievement_id.clone())
+            .collect();
+        achievement_ids.sort();
+        assert_eq!(achievement_ids, vec!["a1", "a2"]);
+        let a1 = state
+            .achievements
+            .iter()
+            .find(|a| a.achievement_id == "a1")
+            .unwrap();
+        assert_eq!(a1.source, "primary", "primary wins on achievement collision");
+
+        let mut unlock_ids: Vec<_> = state.unlocks.iter().map(|u| u.unlock_id.clone()).collect();
+        unlock_ids.sort();
+        assert_eq!(unlock_ids, vec!["u1", "u2"]);
+        let u1 = state
+            .unlocks
+            .iter()
+            .find(|u| u.unlock_id == "u1")
+            .unwrap();
+        assert_eq!(u1.source, "primary", "primary wins on unlock collision");
+        assert_eq!(u1.slot, "badge", "secondary fills missing unlock slot");
+        assert_eq!(u1.name, "Secondary Badge", "secondary fills missing unlock name");
+        let u2 = state
+            .unlocks
+            .iter()
+            .find(|u| u.unlock_id == "u2")
+            .unwrap();
+        assert_eq!(u2.slot, "badge");
+        assert_eq!(u2.name, "Second Badge");
+
+        let mut equipped: Vec<_> = state
+            .equipped
+            .iter()
+            .map(|e| (e.slot.clone(), e.unlock_id.clone()))
+            .collect();
+        equipped.sort();
+        assert_eq!(
+            equipped,
+            vec![
+                ("cape".to_string(), "u2".to_string()),
+                ("hat".to_string(), "u1".to_string()),
+            ],
+            "primary wins equipped per-slot conflict; secondary-only moves over"
+        );
+
+        assert!(db.get_user_by_uuid(&secondary).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn grant_unlock_grants_store_metadata_and_update_counts() {
+        let db = temp_db().await;
+        let uid = add(&db, "u", "c").await;
+
+        let outcome = db
+            .grant_rewards(
+                &uid,
+                &["a1".into()],
+                &["legacy".into()],
+                &[
+                    UserUnlockGrant {
+                        unlock_id: "badge-b".into(),
+                        slot: "badge".into(),
+                        name: "Gold Badge".into(),
+                    },
+                    UserUnlockGrant {
+                        unlock_id: "hat-h".into(),
+                        slot: "hat".into(),
+                        name: "Nice Hat".into(),
+                    },
+                ],
+                "src",
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.newly_granted_achievements, vec!["a1"]);
+        assert_eq!(
+            outcome.newly_granted_unlocks,
+            vec!["badge-b", "hat-h", "legacy"]
+        );
+
+        let user = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        assert_eq!(user.achievement_count, 1);
+        assert_eq!(user.badge_count, 1, "only slot=badge counts as a badge");
+
+        let state = db.get_achievement_state(&uid).await.unwrap().unwrap();
+        let badge = state
+            .unlocks
+            .iter()
+            .find(|u| u.unlock_id == "badge-b")
+            .unwrap();
+        assert_eq!(badge.slot, "badge");
+        assert_eq!(badge.name, "Gold Badge");
+        let hat = state
+            .unlocks
+            .iter()
+            .find(|u| u.unlock_id == "hat-h")
+            .unwrap();
+        assert_eq!(hat.slot, "hat");
+        assert_eq!(hat.name, "Nice Hat");
+        let legacy = state
+            .unlocks
+            .iter()
+            .find(|u| u.unlock_id == "legacy")
+            .unwrap();
+        assert_eq!(legacy.slot, "");
+        assert_eq!(legacy.name, "");
+
+        let again = db
+            .grant_rewards(
+                &uid,
+                &["a1".into()],
+                &["legacy".into()],
+                &[UserUnlockGrant {
+                    unlock_id: "badge-b".into(),
+                    slot: "badge".into(),
+                    name: "Gold Badge".into(),
+                }],
+                "src2",
+            )
+            .await
+            .unwrap();
+        assert!(again.newly_granted_achievements.is_empty());
+        assert!(again.newly_granted_unlocks.is_empty());
+        let user = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        assert_eq!(user.achievement_count, 1);
+        assert_eq!(user.badge_count, 1);
+    }
+
+    #[tokio::test]
+    async fn badge_shelf_loads_equipped_badge_slots_with_names() {
+        let db = temp_db().await;
+        let uid = add(&db, "u", "c").await;
+
+        let grants: Vec<UserUnlockGrant> = (1..=6)
+            .map(|i| UserUnlockGrant {
+                unlock_id: format!("b{i}"),
+                slot: "badge".into(),
+                name: format!("Badge {i}"),
+            })
+            .collect();
+        db.grant_rewards(&uid, &[], &[], &grants, "src")
+            .await
+            .unwrap();
+        for i in 1..=6 {
+            db.set_equipped(&uid, &format!("badge_{i}"), &format!("b{i}"))
+                .await
+                .unwrap();
+        }
+        db.set_equipped(&uid, "hat", "b1").await.unwrap();
+
+        let user = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        assert_eq!(user.badge_count, 6);
+        let shelf: Vec<(String, String, String)> = user
+            .badge_shelf
+            .iter()
+            .map(|b| (b.slot.clone(), b.unlock_id.clone(), b.name.clone()))
+            .collect();
+        assert_eq!(
+            shelf,
+            (1..=6)
+                .map(|i| (format!("badge_{i}"), format!("b{i}"), format!("Badge {i}")))
+                .collect::<Vec<_>>()
+        );
+
+        db.set_equipped(&uid, "badge_6", "unknown-unlock")
+            .await
+            .unwrap();
+        let user = db.get_user_by_uuid(&uid).await.unwrap().unwrap();
+        let last = user.badge_shelf.last().unwrap();
+        assert_eq!(last.slot, "badge_6");
+        assert_eq!(last.unlock_id, "unknown-unlock");
+        assert_eq!(last.name, "", "missing unlock row falls back to empty name");
+    }
+
+    #[tokio::test]
+    async fn migration_v7_backfills_counts_and_adds_unlock_metadata() {
+        let dir = std::env::temp_dir().join(format!("cok_udb_mig7_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+
+        {
+            let db = UserDatabase::new();
+            db.initialize(&path).await.unwrap();
+        }
+        {
+            let raw = turso::Builder::new_local(path.to_string_lossy().as_ref())
+                .build()
+                .await
+                .unwrap();
+            let conn = raw.connect().unwrap();
+            conn.execute("DROP TABLE users", ()).await.unwrap();
+            conn.execute(
+                "CREATE TABLE users (
+                    uuid7 TEXT PRIMARY KEY, schema_version INTEGER NOT NULL DEFAULT 1,
+                    username TEXT NOT NULL, is_sponsor INTEGER NOT NULL DEFAULT 0,
+                    is_moderator INTEGER NOT NULL DEFAULT 0, is_admin INTEGER NOT NULL DEFAULT 0,
+                    is_owner INTEGER NOT NULL DEFAULT 0, score INTEGER NOT NULL DEFAULT 0,
+                    merits INTEGER NOT NULL DEFAULT 0, demerits INTEGER NOT NULL DEFAULT 0,
+                    flags TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                    total_score INTEGER NOT NULL DEFAULT 0, messages_sent INTEGER NOT NULL DEFAULT 0,
+                    head_background_color TEXT NOT NULL DEFAULT '', message_animation TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT NOT NULL DEFAULT '', accent_color TEXT NOT NULL DEFAULT '',
+                    donation_total_ppp_micros INTEGER NOT NULL DEFAULT 0, streams_attended INTEGER NOT NULL DEFAULT 0
+                )",
+                (),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO users (uuid7, schema_version, username, created_at, updated_at) \
+                 VALUES ('u-old', 7, 'legacy', 1, 1)",
+                (),
+            )
+            .await
+            .unwrap();
+            conn.execute("DROP TABLE user_unlocks", ()).await.unwrap();
+            conn.execute(
+                "CREATE TABLE user_unlocks (
+                    user_uuid7 TEXT NOT NULL, unlock_id TEXT NOT NULL,
+                    unlocked_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (user_uuid7, unlock_id)
+                )",
+                (),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_unlocks (user_uuid7, unlock_id, unlocked_at, source) \
+                 VALUES ('u-old', 'old-unlock', 10, 'legacy')",
+                (),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_achievements (user_uuid7, achievement_id, awarded_at, source) \
+                 VALUES ('u-old', 'old-a1', 10, 'legacy')",
+                (),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_achievements (user_uuid7, achievement_id, awarded_at, source) \
+                 VALUES ('u-old', 'old-a2', 11, 'legacy')",
+                (),
+            )
+            .await
+            .unwrap();
+        }
+
+        let db = UserDatabase::new();
+        db.initialize(&path).await.unwrap();
+        let u = db.get_user_by_uuid("u-old").await.unwrap().unwrap();
+        assert_eq!(u.achievement_count, 2);
+        assert_eq!(u.badge_count, 0, "v7 unlock rows have empty slot");
+        let state = db.get_achievement_state("u-old").await.unwrap().unwrap();
+        assert_eq!(state.unlocks.len(), 1);
+        assert_eq!(state.unlocks[0].slot, "");
+        assert_eq!(state.unlocks[0].name, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_user_config_deep_merges_and_canonicalizes() {
+        let db = temp_db().await;
+        let u = add(&db, "cfg", "ccfg").await;
+
+        let first = db
+            .update_user_config(
+                &u,
+                r#"{"mod_b":{"theme":"dark","nested":{"a":1,"b":2}},"mod_a":{"array":[1,2],"x":true}}"#,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // Keys are sorted recursively (mod_a before mod_b, nested a before b).
+        assert_eq!(
+            first,
+            r#"{"mod_a":{"array":[1,2],"x":true},"mod_b":{"nested":{"a":1,"b":2},"theme":"dark"}}"#
+        );
+
+        // Deep merge keeps untouched siblings, replaces arrays/scalars, adds keys.
+        let merged = db
+            .update_user_config(
+                &u,
+                r#"{"mod_b":{"nested":{"b":9,"c":3},"theme":"light","new":true},"mod_a":{"array":[7]}}"#,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            merged,
+            r#"{"mod_a":{"array":[7],"x":true},"mod_b":{"nested":{"a":1,"b":9,"c":3},"new":true,"theme":"light"}}"#
+        );
+        assert_eq!(
+            db.read_user_value(&u, "user_config").await.unwrap().unwrap(),
+            merged
+        );
+    }
+
+    #[tokio::test]
+    async fn update_user_config_null_deletes_and_prunes_empty_modules() {
+        let db = temp_db().await;
+        let u = add(&db, "cfgnull", "ccfgnull").await;
+        db.update_user_config(
+            &u,
+            r#"{"alpha":{"keep":1,"drop":2},"beta":{"only":3},"gamma":{"nested":{"x":1}}}"#,
+        )
+        .await
+        .unwrap();
+
+        // Null deletes a nested key...
+        let merged = db
+            .update_user_config(
+                &u,
+                r#"{"alpha":{"drop":null},"gamma":{"nested":{"x":null}}}"#,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged, r#"{"alpha":{"keep":1},"beta":{"only":3}}"#);
+
+        // ...and deleting the last key of a module prunes the module object.
+        let merged = db
+            .update_user_config(&u, r#"{"alpha":null,"beta":{"only":null}}"#)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged, "{}");
+    }
+
+    #[tokio::test]
+    async fn update_user_config_rejects_missing_user_and_bad_patch() {
+        let db = temp_db().await;
+        assert!(
+            db.update_user_config("missing", r#"{"m":{}}"#)
+                .await
+                .unwrap()
+                .is_none(),
+            "missing user yields Ok(None)"
+        );
+
+        let u = add(&db, "cfgbad", "ccfgbad").await;
+        assert!(
+            db.update_user_config(&u, "not json").await.is_err(),
+            "malformed patch must be rejected"
+        );
+        assert!(
+            db.update_user_config(&u, "[1,2]").await.is_err(),
+            "non-object patch must be rejected"
+        );
+        assert!(
+            db.read_user_value(&u, "user_config").await.unwrap().is_none(),
+            "rejected patches must not write anything"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_user_config_serializes_concurrent_patches_and_is_idempotent() {
+        let db = temp_db().await;
+        let u = add(&db, "cfgcon", "ccfgcon").await;
+
+        let d1 = db.clone();
+        let d2 = db.clone();
+        let u1 = u.clone();
+        let u2 = u.clone();
+        let (r1, r2) = tokio::join!(
+            d1.update_user_config(&u1, r#"{"mod_a":{"v":1}}"#),
+            d2.update_user_config(&u2, r#"{"mod_b":{"v":2}}"#)
+        );
+        r1.unwrap().unwrap();
+        r2.unwrap().unwrap();
+
+        // Neither concurrent patch clobbered the other.
+        let stored = db.read_user_value(&u, "user_config").await.unwrap().unwrap();
+        assert_eq!(stored, r#"{"mod_a":{"v":1},"mod_b":{"v":2}}"#);
+
+        // Re-applying the same patch is idempotent.
+        let again = db
+            .update_user_config(&u, r#"{"mod_a":{"v":1}}"#)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again, stored);
     }
 }

@@ -19,3 +19,4 @@ user_data_backup.db
 *.db.bak-*
 
 /target/
+/target
